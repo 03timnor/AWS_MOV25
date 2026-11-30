@@ -1,7 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Nordvik Fastigheter AB - tenant portal. Stack 00 (foundation):
-  operations alert topic, monthly cost budget with alerts and an optional CloudTrail audit trail.
+  operations alert topic and an optional CloudTrail audit trail.
+  (The cost budget is in V49_08-budget.yaml, deployed to us-east-1 where AWS Budgets is available in CloudFormation.)
 
 Parameters:
   ProjectName:
@@ -12,12 +13,7 @@ Parameters:
   AlertEmail:
     Type: String
     AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
-    Description: Operations e-mail that receives alarms and budget alerts (own address during the lab).
-  MonthlyBudgetUsd:
-    Type: Number
-    Default: 120
-    MinValue: 1
-    Description: Maximum monthly operating cost in USD.
+    Description: Operations e-mail that receives alarms (own address during the lab).
   BucketSuffix:
     Type: String
     Default: 03timnor-01
@@ -71,42 +67,6 @@ Resources:
             Condition:
               Bool:
                 aws:SecureTransport: "false"
-
-  # ---------------------------------------------------------------------------
-  # Cost control - budget with alarms (requirement: max 120 USD/month)
-  # ---------------------------------------------------------------------------
-  MonthlyBudget:
-    Type: AWS::Budgets::Budget
-    Properties:
-      Budget:
-        BudgetName: !Sub ${ProjectName}-monthly-budget
-        BudgetType: COST
-        TimeUnit: MONTHLY
-        BudgetLimit:
-          Amount: !Ref MonthlyBudgetUsd
-          Unit: USD
-      NotificationsWithSubscribers:
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 50
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
-        - Notification:
-            NotificationType: ACTUAL
-            ComparisonOperator: GREATER_THAN
-            Threshold: 80
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
-        - Notification:
-            NotificationType: FORECASTED
-            ComparisonOperator: GREATER_THAN
-            Threshold: 100
-            ThresholdType: PERCENTAGE
-          Subscribers:
-            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
 
   # ---------------------------------------------------------------------------
   # Audit trail - who did what in the account (read by IT operations and consultant)

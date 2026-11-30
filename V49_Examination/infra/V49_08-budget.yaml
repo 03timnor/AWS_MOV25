@@ -1,0 +1,64 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 08 (cost control):
+  monthly cost budget with e-mail alerts (requirement - max 120 USD/month).
+  AWS Budgets is a global, account-wide service and its CloudFormation resource is only
+  available in us-east-1, so this stack is deployed there. It stores no Nordvik data.
+
+Metadata:
+  cfn-lint:
+    config:
+      regions: [us-east-1]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Operations e-mail that receives the budget alerts.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 120
+    MinValue: 1
+    Description: Maximum monthly operating cost in USD.
+
+Resources:
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${ProjectName}-monthly-budget
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+
+Outputs:
+  BudgetName:
+    Value: !Ref MonthlyBudget

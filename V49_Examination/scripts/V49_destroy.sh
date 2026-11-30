@@ -22,7 +22,7 @@ empty_and_delete_bucket() {
   for kind in Versions DeleteMarkers; do
     while true; do
       batch="$(aws s3api list-object-versions --bucket "$bucket" --no-paginate \
-        --query "{Objects: $kind[:1000].{Key: Key, VersionId: VersionId}, Quiet: \`true\`}" --output json)"
+        --query "{Objects: ${kind}[:1000].{Key: Key, VersionId: VersionId}, Quiet: \`true\`}" --output json)"
       grep -q '"Key"' <<<"$batch" || break
       aws s3api delete-objects --bucket "$bucket" --delete "$batch" >/dev/null
     done
@@ -32,12 +32,13 @@ empty_and_delete_bucket() {
 }
 
 delete_stack() {
-  local name
+  local name region
   name="$(stack_name "$1")"
-  aws cloudformation describe-stacks --stack-name "$name" >/dev/null 2>&1 || { info "$name does not exist"; return 0; }
-  info "Deleting $name"
-  aws cloudformation delete-stack --stack-name "$name"
-  aws cloudformation wait stack-delete-complete --stack-name "$name"
+  region="$(region_for "$1")"
+  aws cloudformation describe-stacks --region "$region" --stack-name "$name" >/dev/null 2>&1 || { info "$name does not exist"; return 0; }
+  info "Deleting $name ($region)"
+  aws cloudformation delete-stack --region "$region" --stack-name "$name"
+  aws cloudformation wait stack-delete-complete --region "$region" --stack-name "$name"
   ok "$name deleted"
 }
 
@@ -54,6 +55,7 @@ delete_stack network
 
 # Both buckets are retained by CloudFormation; remove them once the trail has stopped writing
 delete_stack foundation
+delete_stack budget
 [[ -n "$TRAIL_BUCKET" && "$TRAIL_BUCKET" != "None" ]] && empty_and_delete_bucket "$TRAIL_BUCKET" || true
 [[ -n "$BACKUP_BUCKET" && "$BACKUP_BUCKET" != "None" ]] && empty_and_delete_bucket "$BACKUP_BUCKET" || true
 

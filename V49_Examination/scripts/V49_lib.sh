@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2034  # variables here are used by the scripts that source this file
 # Shared helpers for the Nordvik deployment scripts. Sourced, not executed.
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -7,8 +8,10 @@ CONFIG_FILE="${CONFIG_FILE:-$ROOT_DIR/config/nordvik.env}"
 
 # Load settings: config file first, then environment variables win (used by GitHub Actions)
 if [[ -f "$CONFIG_FILE" ]]; then
+  set -a
   # shellcheck disable=SC1090
-  set -a; source "$CONFIG_FILE"; set +a
+  source "$CONFIG_FILE"
+  set +a
 fi
 
 AWS_REGION="${AWS_REGION:-eu-north-1}"
@@ -36,7 +39,9 @@ CREATE_OIDC_PROVIDER="${CREATE_OIDC_PROVIDER:-true}"
 export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
 
 # Stack order matters: later stacks import outputs from earlier ones
-STACK_ORDER=(foundation network security data iam app monitoring)
+# budget is account-wide and lives in us-east-1 (the only region with AWS::Budgets::Budget)
+STACK_ORDER=(budget foundation network security data iam app monitoring)
+BUDGET_REGION=us-east-1
 
 template_for() {
   case "$1" in
@@ -48,6 +53,7 @@ template_for() {
     app)        echo V49_05-app.yaml ;;
     monitoring) echo V49_06-monitoring.yaml ;;
     github)     echo V49_07-github-oidc.yaml ;;
+    budget)     echo V49_08-budget.yaml ;;
     *) return 1 ;;
   esac
 }
@@ -59,6 +65,9 @@ fail()  { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*"; }
 die()   { fail "$*"; exit 1; }
 
 stack_name() { echo "$PROJECT-$1"; }
+
+# Region each stack is deployed to
+region_for() { if [[ "$1" == "budget" ]]; then echo "$BUDGET_REGION"; else echo "$AWS_REGION"; fi; }
 
 # stack_output <stack-key> <OutputKey>
 stack_output() {

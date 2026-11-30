@@ -12,7 +12,14 @@ ERRORS=0
 
 if command -v cfn-lint >/dev/null; then
   info "cfn-lint"
-  cfn-lint --regions eu-north-1 -- "$INFRA_DIR"/*.yaml && ok "cfn-lint passed" || ERRORS=$((ERRORS + 1))
+  # The budget template targets us-east-1 (see V49_08-budget.yaml); everything else eu-north-1
+  mapfile -t REGIONAL < <(find "$INFRA_DIR" -name '*.yaml' ! -name 'V49_08-budget.yaml' | sort)
+  if cfn-lint --regions "$AWS_REGION" -- "${REGIONAL[@]}" \
+     && cfn-lint --regions "$BUDGET_REGION" -- "$INFRA_DIR/V49_08-budget.yaml"; then
+    ok "cfn-lint passed"
+  else
+    ERRORS=$((ERRORS + 1))
+  fi
 else
   warn "cfn-lint not installed (pip install cfn-lint) - skipped"
 fi
@@ -29,7 +36,12 @@ fi
 
 if command -v shellcheck >/dev/null; then
   info "shellcheck"
-  shellcheck -x "$ROOT_DIR"/scripts/*.sh && ok "shellcheck passed" || ERRORS=$((ERRORS + 1))
+  # -x/-P follow "source" of V49_lib.sh; info/style notes are shown but do not fail the build
+  if shellcheck -x -P SCRIPTDIR --severity=warning "$ROOT_DIR"/scripts/*.sh; then
+    ok "shellcheck passed"
+  else
+    ERRORS=$((ERRORS + 1))
+  fi
 else
   warn "shellcheck not installed - skipped"
 fi
@@ -38,4 +50,8 @@ for script in "$ROOT_DIR"/scripts/*.sh; do
   bash -n "$script" || { fail "syntax error in $script"; ERRORS=$((ERRORS + 1)); }
 done
 
-[[ "$ERRORS" -eq 0 ]] && ok "All validations passed" || die "$ERRORS validation step(s) failed"
+if [[ "$ERRORS" -eq 0 ]]; then
+  ok "All validations passed"
+else
+  die "$ERRORS validation step(s) failed"
+fi

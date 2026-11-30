@@ -46,19 +46,19 @@ jobs:
       ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
       CONFIG_FILE: /dev/null
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Validate templates
+      - name: Validate templates and scripts
         run: |
           pip install cfn-lint
-          cfn-lint --regions eu-north-1 -- infra/*.yaml
+          scripts/V49_validate.sh --offline
 
       - name: AWS credentials via OIDC (no stored keys)
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v5
         with:
           role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
           aws-region: eu-north-1
@@ -82,7 +82,7 @@ jobs:
 
       - name: Upload verification report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: v49-verification-report
           path: V49_Examination/docs/verification-*.md

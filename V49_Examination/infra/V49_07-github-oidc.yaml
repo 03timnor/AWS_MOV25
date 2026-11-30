@@ -85,7 +85,10 @@ Resources:
               - Sid: DeployOnlyInSweden
                 Effect: Deny
                 NotAction: [iam:*, sts:*, budgets:*, cloudfront:*, route53:*, wafv2:*, acm:*, s3:ListAllMyBuckets]
-                Resource: "*"
+                # The account-wide budget stack (V49_08) is the only thing allowed in us-east-1
+                NotResource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:stack/${ProjectName}-budget/*
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:changeSet/*
                 Condition:
                   StringNotEquals:
                     aws:RequestedRegion: eu-north-1

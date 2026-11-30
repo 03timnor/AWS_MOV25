@@ -41,7 +41,7 @@ check() {
 stacks_complete() {
   local key status
   for key in "${STACK_ORDER[@]}"; do
-    status="$(aws cloudformation describe-stacks --stack-name "$(stack_name "$key")" --query 'Stacks[0].StackStatus' --output text 2>/dev/null)"
+    status="$(aws cloudformation describe-stacks --region "$(region_for "$key")" --stack-name "$(stack_name "$key")" --query 'Stacks[0].StackStatus' --output text 2>/dev/null)"
     [[ "$status" == *_COMPLETE && "$status" != *ROLLBACK* && "$status" != DELETE* ]] || { echo "$key=$status"; return 1; }
   done
   echo "${#STACK_ORDER[@]} stacks complete"
@@ -191,4 +191,9 @@ fi
 } >> "$REPORT"
 echo
 info "Report written to ${REPORT#"$ROOT_DIR"/}"
-[[ "$FAILED" -eq 0 ]] && ok "All $PASS checks passed" || { fail "$FAILED of $((PASS + FAILED)) checks failed"; exit 1; }
+if [[ "$FAILED" -eq 0 ]]; then
+  ok "All $PASS checks passed"
+else
+  fail "$FAILED of $((PASS + FAILED)) checks failed"
+  exit 1
+fi

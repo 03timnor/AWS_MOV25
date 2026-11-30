@@ -2,7 +2,7 @@
 # Deploys (creates or updates) the Nordvik tenant portal from the CloudFormation templates in infra/.
 #
 # Usage:
-#   scripts/V49_deploy.sh                 # all stacks in dependency order (00 -> 06)
+#   scripts/V49_deploy.sh                 # all stacks in dependency order (08 budget, then 00 -> 06)
 #   scripts/V49_deploy.sh app monitoring  # only the named stacks
 #   scripts/V49_deploy.sh github          # optional GitHub Actions OIDC role (stack 07)
 #
@@ -18,8 +18,9 @@ resolve_admin_cidr
 stack_parameters() {
   case "$1" in
     foundation)
-      echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL MonthlyBudgetUsd=$MONTHLY_BUDGET_USD" \
-           "BucketSuffix=$BUCKET_SUFFIX EnableCloudTrail=$ENABLE_CLOUDTRAIL" ;;
+      echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL BucketSuffix=$BUCKET_SUFFIX EnableCloudTrail=$ENABLE_CLOUDTRAIL" ;;
+    budget)
+      echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL MonthlyBudgetUsd=$MONTHLY_BUDGET_USD" ;;
     network)
       echo "ProjectName=$PROJECT NatType=$NAT_TYPE" ;;
     security)
@@ -45,10 +46,10 @@ deploy_stack() {
   local key="$1" template name
   template="$INFRA_DIR/$(template_for "$key")" || die "Unknown stack: $key"
   name="$(stack_name "$key")"
-  info "Deploying $name ($(basename "$template"))"
+  info "Deploying $name ($(basename "$template")) in $(region_for "$key")"
   # shellcheck disable=SC2046
   aws cloudformation deploy \
-    --region "$AWS_REGION" \
+    --region "$(region_for "$key")" \
     --stack-name "$name" \
     --template-file "$template" \
     --capabilities CAPABILITY_NAMED_IAM \
