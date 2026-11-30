@@ -1,0 +1,699 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 05 (compute):
+  Application Load Balancer, launch template with WordPress bootstrap, Auto Scaling group across
+  two Availability Zones with CPU target tracking and month-end scheduled scaling, optional WAF,
+  web log groups and automated weekly patching with Systems Manager.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  AdminCidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
+    Description: Only this network can reach /wp-admin and /wp-login.php (lab - own IP/32, production - 198.51.100.0/24).
+  AlertEmail:
+    Type: String
+    Description: E-mail of the initial WordPress administrator.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: t3.micro is free tier eligible in eu-north-1 and handles about 30 concurrent visitors below 70 percent CPU.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 - resolved on every deploy, so a redeploy rolls out a patched image.
+  MinSize:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: At least one server per Availability Zone.
+  MaxSize:
+    Type: Number
+    Default: 6
+  MonthEndMinSize:
+    Type: Number
+    Default: 4
+    Description: Pre-warmed capacity from the 25th to the 2nd (120 visitors / about 30 per server).
+  CpuTargetPercent:
+    Type: Number
+    Default: 60
+    Description: Target tracking keeps average CPU here, below the 70 percent alarm threshold.
+  WordPressVersion:
+    Type: String
+    Default: latest
+    Description: WordPress core version (pin, for example 6.8.3, for fully repeatable builds).
+  WordPressLocale:
+    Type: String
+    Default: en_US
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: Optional ACM certificate ARN (eu-north-1). Empty = HTTP only (lab without a domain).
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Optional public host name, for example portal.nordvik.se. Empty = use the ALB DNS name.
+  EnableWaf:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: AWS WAF with managed rules (about 8-10 USD/month extra).
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  HasDomain: !Not [!Equals [!Ref DomainName, ""]]
+  CreateWaf: !Equals [!Ref EnableWaf, "true"]
+
+Resources:
+  # ===========================================================================
+  # Log groups for the web tier (created before the servers start shipping logs)
+  # ===========================================================================
+  HttpdAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/httpd-access
+      RetentionInDays: !Ref LogRetentionDays
+
+  HttpdErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/httpd-error
+      RetentionInDays: !Ref LogRetentionDays
+
+  PhpErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/php-error
+      RetentionInDays: !Ref LogRetentionDays
+
+  BootstrapLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/bootstrap
+      RetentionInDays: !Ref LogRetentionDays
+
+  BackupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/backup
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ===========================================================================
+  # Application Load Balancer
+  # ===========================================================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectName}-alb
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-PublicSubnetIds" }]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-AlbSecurityGroupId
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
+        - { Key: routing.http.desync_mitigation_mode, Value: defensive }
+        - { Key: idle_timeout.timeout_seconds, Value: "60" }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-web-tg
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz.php
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions: !If
+        - HasCertificate
+        - - Type: redirect
+            RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+        - - Type: forward
+            TargetGroupArn: !Ref WebTargetGroup
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # --- Administrative access restricted at the edge (before traffic reaches any server) ---
+  # admin-ajax.php is used by front-end features for all visitors and stays open
+  AdminAjaxRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin/admin-ajax.php] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  AdminFromAdminNetworkRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin, /wp-admin/*, /wp-login.php, /xmlrpc.php] }
+        - Field: source-ip
+          SourceIpConfig: { Values: [!Ref AdminCidr] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  AdminBlockedRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 30
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin, /wp-admin/*, /wp-login.php, /xmlrpc.php] }
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "403"
+            ContentType: text/plain
+            MessageBody: Administrative access is only allowed from the Nordvik office network.
+
+  # Internal files that must never be served
+  SensitiveFilesRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 40
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-config.php*, /.ht*, /readme.html, /license.txt, /wp-content/debug.log] }
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: "404", ContentType: text/plain, MessageBody: Not found }
+
+  # ===========================================================================
+  # Optional AWS WAF - extra layer for OWASP top 10, known bad inputs and rate limiting
+  # ===========================================================================
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: CreateWaf
+    Properties:
+      Name: !Sub ${ProjectName}-waf
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub ${ProjectName}-waf
+      Rules:
+        - Name: aws-common
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+              # Allow normal media uploads (default body limit is 8 KB)
+              RuleActionOverrides:
+                - Name: SizeRestrictions_BODY
+                  ActionToUse: { Count: {} }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-common }
+        - Name: aws-known-bad-inputs
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs }
+        - Name: aws-wordpress
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesWordPressRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-wordpress }
+        - Name: rate-limit-per-ip
+          Priority: 4
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement: { Limit: 1000, AggregateKeyType: IP }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit-per-ip }
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: CreateWaf
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !GetAtt WebAcl.Arn
+
+  # ===========================================================================
+  # Launch template - every server is built identically from this definition
+  # ===========================================================================
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub ${ProjectName}-web-lt
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - { Key: Project, Value: !Ref ProjectName }
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Arn:
+            Fn::ImportValue: !Sub ${ProjectName}-WebServerInstanceProfileArn
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub ${ProjectName}-WebSecurityGroupId
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 8
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${ProjectName}-web" }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Role, Value: web }
+              - { Key: PatchGroup, Value: !Sub "${ProjectName}-web" }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub "${ProjectName}-web-root" }
+              - { Key: Project, Value: !Ref ProjectName }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Nordvik tenant portal - web server bootstrap (Amazon Linux 2023).
+              # WordPress core on local disk, shared wp-content on EFS, secrets read at boot
+              # through the instance role. No keys or passwords are stored in this script.
+              set -euo pipefail
+              exec > >(tee -a /var/log/nordvik-bootstrap.log) 2>&1
+
+              REGION="${AWS::Region}"
+              STACK="${AWS::StackName}"
+              EFS_ID="${EfsId}"
+              DB_HOST="${DbHost}"
+              DB_NAME="${DbName}"
+              DB_SECRET_ARN="${DbSecretArn}"
+              WP_SECRET_ARN="${WpSecretArn}"
+              SITE_URL="${SiteUrl}"
+              ADMIN_EMAIL="${AlertEmail}"
+              BACKUP_BUCKET="${BackupBucket}"
+              WP_VERSION="${WordPressVersion}"
+              WP_LOCALE="${WordPressLocale}"
+              PROJECT="${ProjectName}"
+
+              signal() { /opt/aws/bin/cfn-signal -e "$1" --stack "$STACK" --resource WebAutoScalingGroup --region "$REGION" || true; }
+              trap 'signal 1' ERR
+
+              echo "== 1/8 Installing packages"
+              dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-opcache \
+                amazon-efs-utils amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
+
+              echo "== 2/8 Mounting shared file system (TLS + IAM)"
+              mkdir -p /mnt/efs
+              grep -q "$EFS_ID" /etc/fstab || echo "$EFS_ID:/ /mnt/efs efs _netdev,tls,iam 0 0" >> /etc/fstab
+              for i in $(seq 1 30); do mount -a -t efs && mountpoint -q /mnt/efs && break; echo "EFS not ready ($i)"; sleep 10; done
+              mountpoint -q /mnt/efs
+              mkdir -p /mnt/efs/wp-content/themes /mnt/efs/wp-content/plugins /mnt/efs/wp-content/uploads /mnt/efs/config /mnt/efs/state
+              chown apache:apache /mnt/efs/wp-content /mnt/efs/wp-content/themes /mnt/efs/wp-content/plugins /mnt/efs/wp-content/uploads
+
+              echo "== 3/8 Reading secrets through the instance role"
+              DB_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$DB_SECRET_ARN" --query SecretString --output text)
+              DB_USER=$(jq -r .username <<<"$DB_JSON")
+              DB_PASS=$(jq -r .password <<<"$DB_JSON")
+              for i in $(seq 1 30); do MYSQL_PWD="$DB_PASS" mysql --ssl -h "$DB_HOST" -u "$DB_USER" -e "SELECT 1" "$DB_NAME" >/dev/null && break; echo "DB not ready ($i)"; sleep 10; done
+
+              echo "== 4/8 Installing WordPress core"
+              curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+              chmod 755 /usr/local/bin/wp
+              WP="/usr/local/bin/wp --allow-root --path=/var/www/html"
+              rm -rf /var/www/html && mkdir -p /var/www/html
+              $WP core download --version="$WP_VERSION" --locale="$WP_LOCALE" --skip-content
+              ln -sfn /mnt/efs/wp-content /var/www/html/wp-content
+
+              echo "== 5/8 Writing configuration"
+              exec 9>/mnt/efs/state/bootstrap.lock
+              flock 9
+              if [ ! -s /mnt/efs/config/salts.php ]; then
+                { echo "<?php"
+                  for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+                    echo "define('$k', '$(openssl rand -base64 48 | tr -d '\n')');"
+                  done; } > /mnt/efs/config/salts.php
+              fi
+              chown root:apache /mnt/efs/config/salts.php && chmod 640 /mnt/efs/config/salts.php
+              cat > /var/www/html/wp-config.php <<'PHP'
+              <?php
+              // Generated at boot by the Nordvik bootstrap - do not edit on the server.
+              define('DB_NAME', '__DB_NAME__');
+              define('DB_USER', '__DB_USER__');
+              define('DB_PASSWORD', '__DB_PASS__');
+              define('DB_HOST', '__DB_HOST__');
+              define('DB_CHARSET', 'utf8mb4');
+              define('DB_COLLATE', '');
+              // TLS to RDS (the parameter group requires secure transport)
+              define('MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL | MYSQLI_CLIENT_SSL_DONT_VERIFY_SERVER_CERT);
+              require_once '/mnt/efs/config/salts.php';
+              $table_prefix = 'wp_';
+              if (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $_SERVER['HTTPS'] = 'on'; }
+              define('WP_HOME', '__SITE_URL__');
+              define('WP_SITEURL', '__SITE_URL__');
+              define('DISALLOW_FILE_EDIT', true);
+              define('AUTOMATIC_UPDATER_DISABLED', true);
+              define('FS_METHOD', 'direct');
+              define('WP_DEBUG', false);
+              if (!defined('ABSPATH')) { define('ABSPATH', __DIR__ . '/'); }
+              require_once ABSPATH . 'wp-settings.php';
+              PHP
+              sed -i -e "s|__DB_NAME__|$DB_NAME|" -e "s|__DB_USER__|$DB_USER|" -e "s|__DB_PASS__|$DB_PASS|" \
+                -e "s|__DB_HOST__|$DB_HOST|" -e "s|__SITE_URL__|$SITE_URL|g" /var/www/html/wp-config.php
+              chown root:apache /var/www/html/wp-config.php && chmod 640 /var/www/html/wp-config.php
+
+              if ! $WP core is-installed 2>/dev/null; then
+                echo "First server - installing the WordPress site"
+                WP_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$WP_SECRET_ARN" --query SecretString --output text)
+                $WP core install --url="$SITE_URL" --title="Nordvik Fastigheter Tenant Portal" \
+                  --admin_user="$(jq -r .username <<<"$WP_JSON")" --admin_password="$(jq -r .password <<<"$WP_JSON")" \
+                  --admin_email="$ADMIN_EMAIL" --skip-email
+                $WP theme install twentytwentyfive --activate || $WP theme install twentytwentyfour --activate
+                [ "$WP_LOCALE" = "en_US" ] || $WP language core install "$WP_LOCALE" --activate
+                $WP rewrite structure '/%postname%/'
+                $WP option update blog_public 0
+                chown -R apache:apache /mnt/efs/wp-content
+              fi
+              flock -u 9
+
+              echo "== 6/8 Configuring Apache and PHP"
+              cat > /var/www/html/.htaccess <<'HTACCESS'
+              # BEGIN WordPress
+              <IfModule mod_rewrite.c>
+              RewriteEngine On
+              RewriteBase /
+              RewriteRule ^index\.php$ - [L]
+              RewriteCond %{REQUEST_FILENAME} !-f
+              RewriteCond %{REQUEST_FILENAME} !-d
+              RewriteRule . /index.php [L]
+              </IfModule>
+              # END WordPress
+              HTACCESS
+              cat > /var/www/html/healthz.php <<'PHP'
+              <?php
+              // Lightweight ALB health check - PHP is running on this server (no database call).
+              header('Cache-Control: no-store');
+              echo 'OK';
+              PHP
+              cat > /etc/httpd/conf.d/nordvik.conf <<'CONF'
+              ServerTokens Prod
+              ServerSignature Off
+              TraceEnable Off
+              <Directory "/var/www/html">
+                  Options -Indexes +FollowSymLinks
+                  AllowOverride All
+                  Require all granted
+              </Directory>
+              # Never execute PHP from the upload folders
+              <DirectoryMatch "^/(var/www/html|mnt/efs)/wp-content/uploads">
+                  <FilesMatch "\.(php|phtml|phar)$">
+                      Require all denied
+                  </FilesMatch>
+              </DirectoryMatch>
+              <IfModule remoteip_module>
+                  RemoteIPHeader X-Forwarded-For
+                  RemoteIPInternalProxy ${VpcCidr}
+              </IfModule>
+              <IfModule headers_module>
+                  Header always set X-Content-Type-Options "nosniff"
+                  Header always set X-Frame-Options "SAMEORIGIN"
+                  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+              </IfModule>
+              CONF
+              cat > /etc/php.d/99-nordvik.ini <<'INI'
+              expose_php = Off
+              memory_limit = 256M
+              upload_max_filesize = 64M
+              post_max_size = 64M
+              max_execution_time = 60
+              INI
+              # t3.micro has 1 GiB RAM - cap PHP workers so memory stays below the 80 percent alarm
+              sed -i -e 's/^pm.max_children = .*/pm.max_children = 10/' /etc/php-fpm.d/www.conf
+              systemctl enable --now php-fpm httpd
+
+              echo "== 7/8 Central monitoring (CloudWatch agent) and daily backup"
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
+              {
+                "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+                "metrics": {
+                  "namespace": "CWAgent",
+                  "append_dimensions": { "AutoScalingGroupName": "${!aws:AutoScalingGroupName}", "InstanceId": "${!aws:InstanceId}" },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": {
+                    "mem": { "measurement": ["mem_used_percent"] },
+                    "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true,
+                              "ignore_file_system_types": ["nfs4", "tmpfs", "devtmpfs", "sysfs", "overlay"] }
+                  }
+                },
+                "logs": { "logs_collected": { "files": { "collect_list": [
+                  { "file_path": "/var/log/httpd/access_log", "log_group_name": "/__PROJECT__/web/httpd-access", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/httpd/error_log", "log_group_name": "/__PROJECT__/web/httpd-error", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/php-fpm/www-error.log", "log_group_name": "/__PROJECT__/web/php-error", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/nordvik-bootstrap.log", "log_group_name": "/__PROJECT__/web/bootstrap", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/nordvik-backup.log", "log_group_name": "/__PROJECT__/web/backup", "log_stream_name": "{instance_id}" }
+                ] } } }
+              }
+              CWA
+              sed -i "s|__PROJECT__|$PROJECT|g" /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+                -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+              mkdir -p /etc/nordvik
+              printf 'REGION=%s\nDB_HOST=%s\nDB_NAME=%s\nDB_SECRET_ARN=%s\nBACKUP_BUCKET=%s\n' \
+                "$REGION" "$DB_HOST" "$DB_NAME" "$DB_SECRET_ARN" "$BACKUP_BUCKET" > /etc/nordvik/backup.env
+              chmod 600 /etc/nordvik/backup.env
+              cat > /usr/local/bin/nordvik-backup.sh <<'BACKUP'
+              #!/bin/bash
+              # Daily backup of the WordPress database and shared files to S3 (kept 30 days by lifecycle rules).
+              # Runs on every web server; an EFS lock and a date marker make sure only one server does the work.
+              # The instance role can write but never delete - old versions are removed by S3 lifecycle only.
+              set -euo pipefail
+              exec >> /var/log/nordvik-backup.log 2>&1
+              source /etc/nordvik/backup.env
+              STATE=/mnt/efs/state
+              exec 9>"$STATE/backup.lock"
+              flock -n 9 || { echo "$(date -Is) backup already running on another server"; exit 0; }
+              TODAY=$(date -u +%F)
+              if [ "${!FORCE:-0}" != "1" ] && [ "$(cat "$STATE/last-backup" 2>/dev/null)" = "$TODAY" ]; then
+                echo "$(date -Is) backup for $TODAY already done"; exit 0
+              fi
+              STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+              DB_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$DB_SECRET_ARN" --query SecretString --output text)
+              DB_USER=$(jq -r .username <<<"$DB_JSON")
+              export MYSQL_PWD=$(jq -r .password <<<"$DB_JSON")
+              echo "$(date -Is) dumping database $DB_NAME"
+              mysqldump --ssl --single-transaction --quick --routines --triggers -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" \
+                | gzip -6 | aws s3 cp - "s3://$BACKUP_BUCKET/db/$TODAY/$DB_NAME-$STAMP.sql.gz" --region "$REGION"
+              echo "$(date -Is) syncing wp-content"
+              aws s3 sync /mnt/efs/wp-content "s3://$BACKUP_BUCKET/files/wp-content/" --region "$REGION" --only-show-errors
+              printf '{"date":"%s","stamp":"%s","host":"%s"}\n' "$TODAY" "$STAMP" "$(hostname)" \
+                | aws s3 cp - "s3://$BACKUP_BUCKET/files/last-backup.json" --region "$REGION"
+              echo "$TODAY" > "$STATE/last-backup"
+              echo "$(date -Is) backup $STAMP completed"
+              BACKUP
+              chmod 750 /usr/local/bin/nordvik-backup.sh
+              cat > /etc/systemd/system/nordvik-backup.service <<'UNIT'
+              [Unit]
+              Description=Nordvik daily backup to S3
+              After=network-online.target remote-fs.target
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/bin/nordvik-backup.sh
+              UNIT
+              cat > /etc/systemd/system/nordvik-backup.timer <<'UNIT'
+              [Unit]
+              Description=Run the Nordvik backup every night
+              [Timer]
+              OnCalendar=*-*-* 01:30:00 UTC
+              RandomizedDelaySec=900
+              [Install]
+              WantedBy=timers.target
+              UNIT
+              systemctl daemon-reload
+              systemctl enable --now nordvik-backup.timer
+
+              echo "== 8/8 Self test"
+              curl -fsS http://localhost/healthz.php
+              echo "Bootstrap finished"
+              signal 0
+            - EfsId:
+                Fn::ImportValue: !Sub ${ProjectName}-FileSystemId
+              DbHost:
+                Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
+              DbName:
+                Fn::ImportValue: !Sub ${ProjectName}-DbName
+              DbSecretArn:
+                Fn::ImportValue: !Sub ${ProjectName}-DbMasterSecretArn
+              WpSecretArn:
+                Fn::ImportValue: !Sub ${ProjectName}-WpAdminSecretArn
+              BackupBucket:
+                Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+              VpcCidr:
+                Fn::ImportValue: !Sub ${ProjectName}-VpcCidr
+              SiteUrl: !If
+                - HasDomain
+                - !If [HasCertificate, !Sub "https://${DomainName}", !Sub "http://${DomainName}"]
+                - !If [HasCertificate, !Sub "https://${LoadBalancer.DNSName}", !Sub "http://${LoadBalancer.DNSName}"]
+
+  # ===========================================================================
+  # Auto Scaling group - two AZs, replaced via rolling update when the template changes
+  # ===========================================================================
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref MinSize
+        Timeout: PT20M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !Ref MinSize
+        MaxBatchSize: 1
+        PauseTime: PT20M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+      AutoScalingScheduledAction:
+        IgnoreUnmodifiedGroupSizeProperties: true
+    DependsOn: [HttpdAccessLogGroup, HttpdErrorLogGroup, PhpErrorLogGroup, BootstrapLogGroup, BackupLogGroup]
+    Properties:
+      AutoScalingGroupName: !Sub ${ProjectName}-web-asg
+      VPCZoneIdentifier: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-AppSubnetIds" }]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref MinSize
+      TargetGroupARNs: [!Ref WebTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      DefaultInstanceWarmup: 300
+      CapacityRebalance: false
+      MetricsCollection:
+        - Granularity: 1Minute
+          Metrics: [GroupInServiceInstances, GroupDesiredCapacity, GroupMinSize, GroupMaxSize]
+      NotificationConfigurations:
+        - TopicARN:
+            Fn::ImportValue: !Sub ${ProjectName}-OpsAlertTopicArn
+          NotificationTypes:
+            - autoscaling:EC2_INSTANCE_LAUNCH_ERROR
+            - autoscaling:EC2_INSTANCE_TERMINATE_ERROR
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: false }
+
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref CpuTargetPercent
+
+  # Month-end (the 25th to the 2nd): pre-warm capacity before the tenants arrive
+  MonthEndScaleUp:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      Recurrence: "0 6 25 * *"
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref MonthEndMinSize
+      MaxSize: !Ref MaxSize
+
+  MonthEndScaleDown:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      Recurrence: "0 23 2 * *"
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+
+  # ===========================================================================
+  # Automated patching - less manual server maintenance for IT operations
+  # ===========================================================================
+  WeeklyPatchAssociation:
+    Type: AWS::SSM::Association
+    Properties:
+      AssociationName: !Sub ${ProjectName}-web-weekly-patching
+      Name: AWS-RunPatchBaseline
+      ScheduleExpression: cron(0 3 ? * SUN *)
+      Parameters:
+        Operation: [Install]
+        RebootOption: [NoReboot]
+      Targets:
+        - Key: tag:PatchGroup
+          Values: [!Sub "${ProjectName}-web"]
+      MaxConcurrency: "1"
+      MaxErrors: "1"
+      ComplianceSeverity: HIGH
+
+Outputs:
+  PortalUrl:
+    Value: !If
+      - HasDomain
+      - !If [HasCertificate, !Sub "https://${DomainName}", !Sub "http://${DomainName}"]
+      - !If [HasCertificate, !Sub "https://${LoadBalancer.DNSName}", !Sub "http://${LoadBalancer.DNSName}"]
+    Export: { Name: !Sub "${ProjectName}-PortalUrl" }
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  LoadBalancerFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export: { Name: !Sub "${ProjectName}-AlbFullName" }
+  TargetGroupFullName:
+    Value: !GetAtt WebTargetGroup.TargetGroupFullName
+    Export: { Name: !Sub "${ProjectName}-TargetGroupFullName" }
+  AutoScalingGroupName:
+    Value: !Ref WebAutoScalingGroup
+    Export: { Name: !Sub "${ProjectName}-WebAsgName" }

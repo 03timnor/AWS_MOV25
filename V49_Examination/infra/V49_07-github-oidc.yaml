@@ -1,0 +1,96 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 07 (CI/CD identity, optional):
+  lets GitHub Actions in the Nordvik repository deploy the CloudFormation stacks through OpenID Connect,
+  so no long-lived AWS access keys are stored in GitHub.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  GitHubOwner:
+    Type: String
+    Default: 03timnor
+    Description: GitHub user or organisation that owns the repository.
+  GitHubRepo:
+    Type: String
+    Default: AWS_MOV25
+    Description: Repository name (without owner).
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false if the account already has the token.actions.githubusercontent.com provider.
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-github-deploy-role
+      Description: GitHub Actions - deploy the Nordvik CloudFormation stacks from the main branch / production environment only
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubOidcProvider
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+              StringLike:
+                token.actions.githubusercontent.com:sub:
+                  - !Sub repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main
+                  - !Sub repo:${GitHubOwner}/${GitHubRepo}:environment:production
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
+      Policies:
+        - PolicyName: manage-nordvik-iam-for-stacks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProjectIamResourcesOnly
+                Effect: Allow
+                Action: iam:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:group/${ProjectName}-*
+              - Sid: ReadIam
+                Effect: Allow
+                Action: [iam:Get*, iam:List*, iam:SimulatePrincipalPolicy, iam:CreateServiceLinkedRole]
+                Resource: "*"
+              - Sid: CannotChangeItsOwnTrust
+                Effect: Deny
+                Action: [iam:UpdateAssumeRolePolicy, iam:DeleteRole, iam:PutRolePolicy, iam:AttachRolePolicy]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-github-deploy-role
+              - Sid: DeployOnlyInSweden
+                Effect: Deny
+                NotAction: [iam:*, sts:*, budgets:*, cloudfront:*, route53:*, wafv2:*, acm:*, s3:ListAllMyBuckets]
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: eu-north-1
+
+Outputs:
+  GitHubDeployRoleArn:
+    Description: Save as the repository variable AWS_DEPLOY_ROLE_ARN in GitHub
+    Value: !GetAtt GitHubDeployRole.Arn

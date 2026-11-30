@@ -1,0 +1,40 @@
+# V49 Examination - lints the CloudFormation templates and shell scripts in V49_Examination/.
+# Only runs when something in V49_Examination (or this workflow) changes, so other weeks are unaffected.
+# No AWS credentials needed.
+name: V49 validate
+
+on:
+  push:
+    paths:
+      - "V49_Examination/**"
+      - ".github/workflows/V49_*.yml"
+  pull_request:
+    paths:
+      - "V49_Examination/**"
+      - ".github/workflows/V49_*.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install linters
+        run: |
+          pip install cfn-lint
+          sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Lint CloudFormation and scripts
+        run: scripts/V49_validate.sh --offline

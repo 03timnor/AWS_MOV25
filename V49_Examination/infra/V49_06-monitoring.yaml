@@ -1,0 +1,595 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 06 (central monitoring):
+  CloudWatch alarms for CPU, memory, disk and logs to the operations e-mail, a dashboard,
+  and two serverless checks - an external portal health check and a backup freshness check.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  CpuThreshold:
+    Type: Number
+    Default: 70
+  MemoryThreshold:
+    Type: Number
+    Default: 80
+  DiskThreshold:
+    Type: Number
+    Default: 80
+  DbFreeStorageThresholdBytes:
+    Type: Number
+    Default: 4294967296
+    Description: 4 GiB free = 80 percent used of the initial 20 GiB.
+  DbFreeMemoryThresholdBytes:
+    Type: Number
+    Default: 214748364
+    Description: About 20 percent of 1 GiB (db.t4g.micro) - i.e. memory above 80 percent used.
+  HealthCheckRate:
+    Type: String
+    Default: rate(5 minutes)
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Resources:
+  # ===========================================================================
+  # Web tier alarms (requirement: CPU > 70 % for 5 min, memory > 80 %, disk > 80 %)
+  # Statistic Maximum on the Auto Scaling group dimension = alarm if ANY server crosses the line
+  # ===========================================================================
+  WebCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-cpu-high
+      AlarmDescription: !Sub A web server has used more than ${CpuThreshold} percent CPU for 5 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref CpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  WebMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-memory-high
+      AlarmDescription: !Sub A web server uses more than ${MemoryThreshold} percent memory
+      Namespace: CWAgent
+      MetricName: mem_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref MemoryThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  WebDiskHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-disk-high
+      AlarmDescription: !Sub The root disk of a web server is more than ${DiskThreshold} percent full
+      Namespace: CWAgent
+      MetricName: disk_used_percent
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DiskThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Database alarms
+  # ===========================================================================
+  DbCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-cpu-high
+      AlarmDescription: !Sub The database has used more than ${CpuThreshold} percent CPU for 5 minutes
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref CpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  DbStorageLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-disk-high
+      AlarmDescription: Database storage is more than 80 percent used
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DbFreeStorageThresholdBytes
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  DbMemoryLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-memory-high
+      AlarmDescription: Database freeable memory is low (more than about 80 percent used)
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref DbFreeMemoryThresholdBytes
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Load balancer alarms
+  # ===========================================================================
+  AlbUnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-alb-unhealthy-hosts
+      AlarmDescription: At least one web server fails the load balancer health check
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-TargetGroupFullName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  AlbTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-alb-5xx-errors
+      AlarmDescription: More than 20 server errors (HTTP 5xx) from the web servers in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Log based alarm - PHP fatal errors in the central log group
+  # ===========================================================================
+  PhpFatalMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/php-error
+      FilterPattern: '"PHP Fatal error"'
+      MetricTransformations:
+        - MetricNamespace: Nordvik/Portal
+          MetricName: PhpFatalErrors
+          MetricValue: "1"
+          DefaultValue: 0
+
+  PhpFatalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-php-fatal-errors
+      AlarmDescription: PHP fatal errors were logged on the web servers
+      Namespace: Nordvik/Portal
+      MetricName: PhpFatalErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Serverless check 1 - external health check of the portal (runs outside the VPC)
+  # ===========================================================================
+  HealthCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-portal-healthcheck
+      RetentionInDays: !Ref LogRetentionDays
+
+  HealthCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-healthcheck-lambda-role
+      Description: Portal health check - publish custom metrics and write its own logs only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: metrics-and-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/Portal
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${HealthCheckLogGroup.Arn}
+
+  HealthCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: HealthCheckLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-portal-healthcheck
+      Description: Checks the portal from the internet and verifies that wp-admin is blocked for non-office networks
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt HealthCheckRole.Arn
+      Environment:
+        Variables:
+          PORTAL_URL:
+            Fn::ImportValue: !Sub ${ProjectName}-PortalUrl
+          METRIC_NAMESPACE: Nordvik/Portal
+      Code:
+        ZipFile: |
+          """External synthetic health check for the Nordvik tenant portal.
+
+          Publishes to CloudWatch (namespace Nordvik/Portal):
+            PortalAvailable  - 1 if the start page answers HTTP 200, otherwise 0
+            ResponseTimeMs   - response time for the start page
+            AdminLockdownOk  - 1 if /wp-admin/ is blocked (HTTP 403) from a non-office network
+          """
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          import boto3
+
+          cloudwatch = boto3.client("cloudwatch")
+          URL = os.environ["PORTAL_URL"].rstrip("/")
+          NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Nordvik/Portal")
+
+
+          def fetch(url):
+              request = urllib.request.Request(url, headers={"User-Agent": "nordvik-healthcheck/1.0"})
+              start = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      response.read()
+                      status = response.status
+              except urllib.error.HTTPError as error:
+                  status = error.code
+              except Exception as error:  # timeout, DNS, connection refused
+                  print(f"Request to {url} failed: {error}")
+                  status = 0
+              return status, round((time.monotonic() - start) * 1000)
+
+
+          def handler(event, context):
+              home_status, home_ms = fetch(URL + "/")
+              admin_status, _ = fetch(URL + "/wp-admin/")
+              available = 1 if home_status == 200 else 0
+              lockdown_ok = 1 if admin_status == 403 else 0
+              cloudwatch.put_metric_data(
+                  Namespace=NAMESPACE,
+                  MetricData=[
+                      {"MetricName": "PortalAvailable", "Value": available, "Unit": "Count"},
+                      {"MetricName": "ResponseTimeMs", "Value": home_ms, "Unit": "Milliseconds"},
+                      {"MetricName": "AdminLockdownOk", "Value": lockdown_ok, "Unit": "Count"},
+                  ],
+              )
+              result = {"home": home_status, "ms": home_ms, "wp_admin": admin_status}
+              print(result)
+              return result
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  HealthCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-portal-healthcheck-schedule
+      ScheduleExpression: !Ref HealthCheckRate
+      State: ENABLED
+      Targets:
+        - Id: healthcheck
+          Arn: !GetAtt HealthCheckFunction.Arn
+
+  HealthCheckInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref HealthCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt HealthCheckSchedule.Arn
+
+  PortalDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-portal-unavailable
+      AlarmDescription: The portal start page did not answer HTTP 200 from the internet in two checks in a row
+      Namespace: Nordvik/Portal
+      MetricName: PortalAvailable
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  AdminExposedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-admin-exposed
+      AlarmDescription: wp-admin was reachable from a network outside the admin CIDR - check the ALB listener rules
+      Namespace: Nordvik/Portal
+      MetricName: AdminLockdownOk
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Serverless check 2 - backup freshness (did last night's backup reach S3?)
+  # ===========================================================================
+  BackupCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-backup-check
+      RetentionInDays: !Ref LogRetentionDays
+
+  BackupCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-backupcheck-lambda-role
+      Description: Backup check - list the backup bucket (no read of contents), publish metrics, write own logs
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: list-backups-metrics-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/Portal
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${BackupCheckLogGroup.Arn}
+
+  BackupCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BackupCheckLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-backup-check
+      Description: Publishes the age in hours of the newest database dump and file sync in the backup bucket
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 60
+      Role: !GetAtt BackupCheckRole.Arn
+      Environment:
+        Variables:
+          BACKUP_BUCKET:
+            Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+          METRIC_NAMESPACE: Nordvik/Portal
+      Code:
+        ZipFile: |
+          """Backup freshness check for the Nordvik tenant portal.
+
+          Lists (never reads) the backup bucket and publishes:
+            DbBackupAgeHours    - age of the newest object under db/
+            FileBackupAgeHours  - age of files/last-backup.json (written after each file sync)
+          9999 means that no backup was found.
+          """
+          import datetime
+          import os
+
+          import boto3
+
+          s3 = boto3.client("s3")
+          cloudwatch = boto3.client("cloudwatch")
+          BUCKET = os.environ["BACKUP_BUCKET"]
+          NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Nordvik/Portal")
+
+
+          def newest(prefix):
+              latest = None
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
+                  for item in page.get("Contents", []):
+                      if latest is None or item["LastModified"] > latest:
+                          latest = item["LastModified"]
+              return latest
+
+
+          def age_hours(timestamp):
+              if timestamp is None:
+                  return 9999.0
+              now = datetime.datetime.now(datetime.timezone.utc)
+              return round((now - timestamp).total_seconds() / 3600, 2)
+
+
+          def handler(event, context):
+              db_age = age_hours(newest("db/"))
+              files_age = age_hours(newest("files/last-backup.json"))
+              cloudwatch.put_metric_data(
+                  Namespace=NAMESPACE,
+                  MetricData=[
+                      {"MetricName": "DbBackupAgeHours", "Value": db_age, "Unit": "None"},
+                      {"MetricName": "FileBackupAgeHours", "Value": files_age, "Unit": "None"},
+                  ],
+              )
+              result = {"db_backup_age_hours": db_age, "file_backup_age_hours": files_age}
+              print(result)
+              return result
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  BackupCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-backup-check-schedule
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: backupcheck
+          Arn: !GetAtt BackupCheckFunction.Arn
+
+  BackupCheckInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackupCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BackupCheckSchedule.Arn
+
+  BackupStaleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-backup-stale
+      AlarmDescription: No database backup has reached S3 in the last 26 hours
+      Namespace: Nordvik/Portal
+      MetricName: DbBackupAgeHours
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 26
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Dashboard - one place for IT operations and the consultant
+  # ===========================================================================
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${ProjectName}-operations
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## Nordvik tenant portal - operations overview (${AWS::Region})" } },
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Web CPU % (max per group)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
+                  "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${Asg}"]],
+                  "annotations": { "horizontal": [{ "value": ${CpuThreshold}, "label": "Alarm" }] } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Web memory and disk %", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
+                  "metrics": [["CWAgent", "mem_used_percent", "AutoScalingGroupName", "${Asg}"],
+                              ["CWAgent", "disk_used_percent", "AutoScalingGroupName", "${Asg}"]],
+                  "annotations": { "horizontal": [{ "value": ${MemoryThreshold}, "label": "Alarm" }] } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Servers in service", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+                  "metrics": [["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${Asg}"],
+                              ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Alb}"]] } },
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Requests and 5xx", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                  "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Alb}"],
+                              ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${Alb}"]] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Database CPU %", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                  "metrics": [["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${Db}"]] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "External health check", "region": "${AWS::Region}", "period": 300,
+                  "metrics": [["Nordvik/Portal", "PortalAvailable", { "stat": "Minimum" }],
+                              ["Nordvik/Portal", "ResponseTimeMs", { "stat": "Average", "yAxis": "right" }]] } },
+              { "type": "alarm", "x": 0, "y": 13, "width": 24, "height": 4,
+                "properties": { "title": "Alarms", "alarms": [
+                  "${WebCpuHighAlarm.Arn}", "${WebMemoryHighAlarm.Arn}", "${WebDiskHighAlarm.Arn}",
+                  "${DbCpuHighAlarm.Arn}", "${DbStorageLowAlarm.Arn}", "${DbMemoryLowAlarm.Arn}",
+                  "${AlbUnhealthyHostsAlarm.Arn}", "${PortalDownAlarm.Arn}", "${AdminExposedAlarm.Arn}",
+                  "${BackupStaleAlarm.Arn}", "${PhpFatalAlarm.Arn}" ] } },
+              { "type": "log", "x": 0, "y": 17, "width": 24, "height": 6,
+                "properties": { "title": "Latest web server errors", "region": "${AWS::Region}",
+                  "query": "SOURCE '/${ProjectName}/web/httpd-error' | SOURCE '/${ProjectName}/web/php-error' | fields @timestamp, @logStream, @message | sort @timestamp desc | limit 50" } }
+            ]
+          }
+        - Asg:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Alb:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+          Tg:
+            Fn::ImportValue: !Sub ${ProjectName}-TargetGroupFullName
+          Db:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ProjectName}-operations
+  HealthCheckFunctionName:
+    Value: !Ref HealthCheckFunction
+  BackupCheckFunctionName:
+    Value: !Ref BackupCheckFunction

@@ -1,0 +1,451 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 04 (IAM, least privilege):
+  IT operations admin role (3 people, MFA + office network), read-only consultant role,
+  web server role (secrets, EFS, backup write without delete, logs/metrics) and the backup bucket policy.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  AdminCidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
+    Description: >-
+      Network allowed to administer the environment. Lab - your own public IP/32.
+      Production - Nordvik office network 198.51.100.0/24.
+  RequireMfa:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Require MFA to assume the IT operations and consultant roles.
+  ConsultantAccountId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[0-9]{12}$"
+    Description: Optional - the external consultant's own AWS account (cross-account access). Empty = IAM user in this account.
+  ConsultantExternalId:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      External ID the consultant must present when assuming the role cross-account.
+      Agree on a random value with the consultant and pass it at deploy time - never commit it.
+
+Rules:
+  ExternalIdRequiredForCrossAccount:
+    RuleCondition: !Not [!Equals [!Ref ConsultantAccountId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ConsultantExternalId, ""]]
+        AssertDescription: ConsultantExternalId must be set when ConsultantAccountId is used.
+
+Conditions:
+  MfaRequired: !Equals [!Ref RequireMfa, "true"]
+  ConsultantIsExternal: !Not [!Equals [!Ref ConsultantAccountId, ""]]
+
+Resources:
+  # ===========================================================================
+  # 1. Web server role - what the EC2 instances may do (no access keys on the servers)
+  # ===========================================================================
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-web-role
+      Description: Nordvik web servers - read DB secrets, mount EFS, write (not delete) backups, ship logs and metrics
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Session Manager instead of SSH - no open port 22, every session is logged in CloudTrail
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: read-application-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Sub ${ProjectName}-DbMasterSecretArn
+                  - Fn::ImportValue: !Sub ${ProjectName}-WpAdminSecretArn
+        - PolicyName: mount-shared-file-system
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-FileSystemArn
+              - Effect: Allow
+                Action: elasticfilesystem:DescribeMountTargets
+                Resource: "*"
+        - PolicyName: backup-read-write-no-delete
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListBackupBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Sid: ReadWriteBackupObjects
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn:
+                      Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Sid: ExplicitlyDenyDelete
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:DeleteBucket
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketVersioning
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucketPolicy
+                Resource:
+                  - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+                  - !Sub
+                    - "${BucketArn}/*"
+                    - BucketArn:
+                        Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+        - PolicyName: ship-logs-and-metrics
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CustomMetricsInAgentNamespaceOnly
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CWAgent
+              - Sid: WriteOwnLogGroups
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/web/*
+              - Sid: AgentDimensionLookup
+                Effect: Allow
+                Action:
+                  - ec2:DescribeTags
+                  - ec2:DescribeVolumes
+                  - logs:DescribeLogGroups
+                Resource: "*"
+        - PolicyName: signal-cloudformation
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-app/*
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub ${ProjectName}-web-profile
+      Roles: [!Ref WebServerRole]
+
+  # Resource policy as a second lock: even if the role policy were widened, the bucket refuses deletes
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyDeleteForServersAndConsultant
+            Effect: Deny
+            Principal:
+              AWS:
+                - !GetAtt WebServerRole.Arn
+                - !GetAtt ConsultantRole.Arn
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketVersioning
+            Resource:
+              - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn:
+                    Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+          - Sid: DenyConsultantReadingBackupData
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt ConsultantRole.Arn
+            Action: s3:GetObject*
+            Resource: !Sub
+              - "${BucketArn}/*"
+              - BucketArn:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn:
+                    Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ===========================================================================
+  # 2. IT operations (3 people) - administer the whole environment
+  #    Users sit in a group that may only assume the role; the role carries the rights.
+  # ===========================================================================
+  ItOpsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-it-ops-admin
+      Description: Nordvik IT operations - full operation of the portal environment from the office network with MFA
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition: !If
+              - MfaRequired
+              - IpAddress:
+                  aws:SourceIp: !Ref AdminCidr
+                Bool:
+                  aws:MultiFactorAuthPresent: "true"
+              - IpAddress:
+                  aws:SourceIp: !Ref AdminCidr
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/IAMReadOnlyAccess
+      Policies:
+        - PolicyName: manage-nordvik-iam-resources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageProjectRolesAndProfiles
+                Effect: Allow
+                Action: iam:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${ProjectName}/*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:group/${ProjectName}-consultants
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+        - PolicyName: guardrails
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: NoPrivilegeEscalationOnOwnRoleOrGroup
+                Effect: Deny
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:DeleteRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-it-ops-admin
+              - Sid: DataMustStayInSweden
+                Effect: Deny
+                NotAction:
+                  - iam:*
+                  - sts:*
+                  - organizations:*
+                  - account:*
+                  - budgets:*
+                  - ce:*
+                  - cur:*
+                  - billing:*
+                  - aws-portal:*
+                  - pricing:*
+                  - support:*
+                  - health:*
+                  - trustedadvisor:*
+                  - cloudfront:*
+                  - route53:*
+                  - route53domains:*
+                  - wafv2:*
+                  - acm:*
+                  - s3:ListAllMyBuckets
+                  - s3:GetAccountPublicAccessBlock
+                  - notifications:*
+                Resource: "*"
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: eu-north-1
+              - Sid: ProtectAuditTrail
+                Effect: Deny
+                Action:
+                  - cloudtrail:StopLogging
+                  - cloudtrail:DeleteTrail
+                  - cloudtrail:UpdateTrail
+                  - cloudtrail:PutEventSelectors
+                Resource: "*"
+              - Sid: ShellAccessOnlyFromAdminNetwork
+                Effect: Deny
+                Action:
+                  - ssm:StartSession
+                  - ssm:SendCommand
+                Resource: "*"
+                Condition:
+                  NotIpAddress:
+                    aws:SourceIp: !Ref AdminCidr
+                  Bool:
+                    aws:ViaAWSService: "false"
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  ItOpsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub ${ProjectName}-it-ops
+      Policies:
+        - PolicyName: assume-it-ops-role
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt ItOpsRole.Arn
+      ManagedPolicyArns:
+        - !Ref SelfServiceCredentialsPolicy
+
+  # Shared by both groups: users can set their own password and MFA device, nothing else
+  SelfServiceCredentialsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${ProjectName}-self-service-credentials
+      Description: Lets a Nordvik user manage only their own password and MFA device
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ManageOwnPasswordAndMfa
+            Effect: Allow
+            Action:
+              - iam:ChangePassword
+              - iam:GetUser
+              - iam:ListMFADevices
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${ProjectName}/${!aws:username}"
+          - Sid: CreateOwnVirtualMfa
+            Effect: Allow
+            Action: iam:CreateVirtualMFADevice
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/*"
+          - Sid: ReadPasswordPolicy
+            Effect: Allow
+            Action:
+              - iam:GetAccountPasswordPolicy
+              - iam:ListVirtualMFADevices
+            Resource: "*"
+
+  # ===========================================================================
+  # 3. External consultant - read only: instances, alarms, logs. No data, no secrets, no shell.
+  # ===========================================================================
+  ConsultantRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-consultant-readonly
+      Description: External consultant - view instances, alarms and logs only
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If
+                - ConsultantIsExternal
+                - !Sub arn:${AWS::Partition}:iam::${ConsultantAccountId}:root
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+            # Cross-account: the consultant's account must present the External ID.
+            # Same account: the consultant user must be signed in with MFA.
+            Condition: !If
+              - ConsultantIsExternal
+              - StringEquals:
+                  sts:ExternalId: !Ref ConsultantExternalId
+              - !If
+                - MfaRequired
+                - Bool:
+                    aws:MultiFactorAuthPresent: "true"
+                - !Ref AWS::NoValue
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/CloudWatchReadOnlyAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ReadOnlyAccess
+      Policies:
+        - PolicyName: deny-data-and-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: NoDataOrSecretAccess
+                Effect: Deny
+                Action:
+                  - s3:GetObject*
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameter*
+                  - ssm:StartSession
+                  - ssm:SendCommand
+                  - ec2:GetPasswordData
+                  - rds-db:connect
+                  - kms:Decrypt
+                Resource: "*"
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  ConsultantGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub ${ProjectName}-consultants
+      Policies:
+        - PolicyName: assume-consultant-role
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt ConsultantRole.Arn
+      ManagedPolicyArns:
+        - !Ref SelfServiceCredentialsPolicy
+
+Outputs:
+  WebServerInstanceProfileArn:
+    Value: !GetAtt WebServerInstanceProfile.Arn
+    Export: { Name: !Sub "${ProjectName}-WebServerInstanceProfileArn" }
+  WebServerRoleArn:
+    Value: !GetAtt WebServerRole.Arn
+    Export: { Name: !Sub "${ProjectName}-WebServerRoleArn" }
+  ItOpsRoleArn:
+    Value: !GetAtt ItOpsRole.Arn
+  ItOpsSwitchRoleUrl:
+    Value: !Sub https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${ItOpsRole}&displayName=Nordvik-ITOps
+  ConsultantRoleArn:
+    Value: !GetAtt ConsultantRole.Arn
+  ConsultantSwitchRoleUrl:
+    Value: !Sub https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${ConsultantRole}&displayName=Nordvik-Consultant

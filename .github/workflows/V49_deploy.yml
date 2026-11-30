@@ -1,0 +1,89 @@
+# V49 Examination - deploys the Nordvik environment from V49_Examination/ with short-lived
+# credentials (OpenID Connect). No AWS access keys are stored in GitHub.
+#
+# Prerequisites (once):
+#   1. Locally: V49_Examination/scripts/V49_deploy.sh github   -> creates nordvik-github-deploy-role
+#   2. GitHub > Settings > Environments > "production" (add yourself as required reviewer)
+#   3. GitHub > Settings > Secrets and variables > Actions > Variables:
+#        AWS_DEPLOY_ROLE_ARN, ALERT_EMAIL, ADMIN_CIDR (198.51.100.0/24 in production)
+#        ENABLE_WEEKLY_REFRESH = true   (optional - turns on the Monday image refresh)
+#
+# The weekly run redeploys the app stack only. The AMI is resolved on every deploy, so new servers
+# start from the latest patched Amazon Linux image (rolling replacement, portal stays up).
+name: V49 deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      stacks:
+        description: "Stacks to deploy (space separated, empty = all)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 4 * * 1"   # Mondays 04:00 UTC
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  deploy:
+    # The scheduled run only happens when explicitly enabled (avoids failing runs after the course)
+    if: github.event_name != 'schedule' || vars.ENABLE_WEEKLY_REFRESH == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: eu-north-1
+      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+      ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate templates
+        run: |
+          pip install cfn-lint
+          cfn-lint --regions eu-north-1 -- infra/*.yaml
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-session-name: github-v49-${{ github.run_id }}
+
+      - name: Deploy
+        env:
+          STACKS: ${{ github.event.inputs.stacks }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          test -n "$ADMIN_CIDR" || { echo "Set the ADMIN_CIDR repository variable"; exit 1; }
+          if [ "$EVENT" = "schedule" ]; then
+            scripts/V49_deploy.sh app
+          else
+            # shellcheck disable=SC2086 - word splitting of the stack list is intended
+            scripts/V49_deploy.sh $STACKS
+          fi
+
+      - name: Verify
+        run: scripts/V49_verify.sh --skip-instance-tests
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v49-verification-report
+          path: V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
