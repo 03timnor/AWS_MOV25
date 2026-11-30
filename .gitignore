@@ -1,53 +1,68 @@
+# ---------------------------------------------------------------------------
+# Keys and credentials
+# ---------------------------------------------------------------------------
 *.pem
-
-id_rsa
-
-id_rsa.pub
-
-*.log
-
 *.ppk
-
 *.key
-
+id_rsa
+id_rsa.pub
 id_*
+.aws/
+credentials
+*accessKeys*.csv
+*_credentials.csv
 
-*.local.*
-
+# ---------------------------------------------------------------------------
+# Local settings (e-mail, IP addresses, account details)
+# Patterns with **/ match in every week folder, e.g. V49_Examination/config/
+# ---------------------------------------------------------------------------
 .env
-
 .env.*
+*.local.*
+**/config/*.env
+!**/config/*.env.example
 
-__pycache__/
+# ---------------------------------------------------------------------------
+# Verification output (contains account ID and public IP)
+# ---------------------------------------------------------------------------
+V4*_verifiering_*.txt
+**/docs/verification-*.md
 
-*.pyc
-
-.venv/
-
-desktop.ini
-
+# ---------------------------------------------------------------------------
+# WordPress and backups downloaded from the servers / S3
+# ---------------------------------------------------------------------------
 wp-config.php
-
+wp-content/
+backup/
+restore/
 *.sql
-
 *.sql.gz
-
 *.tar.gz
 
+# ---------------------------------------------------------------------------
+# Build folders from the weekly scripts
+# ---------------------------------------------------------------------------
 .v42_build/
-
 .v43_build/
-
 .v44_build/
-
 .v45_build/
-
 .v46_build/
-
 .v47_build/
-
 .v48_build/
-
 .v49_build/
 
-V4*_verifiering_*.txt
+# ---------------------------------------------------------------------------
+# Logs, temporary files, Python and editors
+# ---------------------------------------------------------------------------
+*.log
+*.bak
+*.tmp
+*.swp
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
