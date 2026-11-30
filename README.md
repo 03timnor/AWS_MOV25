@@ -24,7 +24,7 @@
 - [x] [V47](https://github.com/03timnor/AWS_MOV25/tree/main/V47)
 
 ## *__V48 - Monitorering och cloud native__*
-- [ ] [V48](https://github.com/03timnor/AWS_MOV25/tree/main/V48)
+- [x] [V48](https://github.com/03timnor/AWS_MOV25/tree/main/V48)
 
 ## *__V49 - Examination__*
 - [ ] [V49](https://github.com/03timnor/AWS_MOV25/tree/main/V49_Examination)
