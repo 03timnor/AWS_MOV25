@@ -41,7 +41,7 @@ Resources:
     Properties:
       RoleName: !Sub ${ProjectName}-github-deploy-role
       Description: GitHub Actions - deploy the Nordvik CloudFormation stacks from the main branch / production environment only
-      MaxSessionDuration: 3600
+      MaxSessionDuration: 7200   # a full deploy (RDS Multi-AZ) or destroy can take 40+ minutes
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:

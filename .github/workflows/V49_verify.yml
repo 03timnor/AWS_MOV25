@@ -1,0 +1,78 @@
+# V49 Examination - verifies that the running Nordvik environment meets the requirements
+# (network, IAM, storage, scaling, monitoring, cost) by running scripts/V49_verify.sh.
+#
+#   - Manual: Actions > V49 verify > Run workflow
+#   - Daily 07:30 Swedish time if the repository variable ENABLE_DAILY_VERIFY = true
+#
+# A failed check makes the run red, and GitHub e-mails you about failed runs.
+# The report is shown on the run's summary page and saved as an artifact.
+# The AWS account ID is masked in the logs and redacted from the report (public repository).
+name: V49 verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      instance_tests:
+        description: "Also test on a web server via Systems Manager (EFS mounted, no keys, backup write/no delete)"
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    - cron: "30 6 * * *"   # 06:30 UTC = 07:30 Swedish time (winter)
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  verify:
+    # Runs from main without the "production" environment, so the daily check needs no approval
+    if: github.event_name != 'schedule' || vars.ENABLE_DAILY_VERIFY == 'true'
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-north-1
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-session-name: github-v49-verify-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Verify the environment
+        env:
+          INSTANCE_TESTS: ${{ github.event_name == 'schedule' || github.event.inputs.instance_tests == 'true' }}
+        run: |
+          if [ "$INSTANCE_TESTS" = "true" ]; then
+            scripts/V49_verify.sh
+          else
+            scripts/V49_verify.sh --skip-instance-tests
+          fi
+
+      - name: Show report on the summary page
+        if: always()
+        run: |
+          for report in docs/verification-*.md; do
+            [ -f "$report" ] && cat "$report" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Save report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: v49-verification-report-${{ github.run_number }}
+          path: V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
+          retention-days: 30

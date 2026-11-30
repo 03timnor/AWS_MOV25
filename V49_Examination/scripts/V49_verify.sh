@@ -12,13 +12,17 @@ SKIP_INSTANCE_TESTS=false
 
 REPORT_DIR="$ROOT_DIR/docs"
 REPORT="$REPORT_DIR/verification-$(date +%Y-%m-%d).md"
+ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+# In GitHub Actions (public repository) the account ID is redacted from the report
+SHOWN_ACCOUNT="$ACCOUNT_ID"; RUN_BY="local"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then SHOWN_ACCOUNT="(redacted)"; RUN_BY="GitHub Actions"; fi
 mkdir -p "$REPORT_DIR"
 PASS=0; FAILED=0
 
 {
   echo "# Verification report - Nordvik tenant portal"
   echo
-  echo "Run: $(date '+%Y-%m-%d %H:%M %Z')  |  Region: $AWS_REGION  |  Account: $(aws sts get-caller-identity --query Account --output text)"
+  echo "Run: $(date '+%Y-%m-%d %H:%M %Z')  |  Region: $AWS_REGION  |  Account: $SHOWN_ACCOUNT  |  Run by: $RUN_BY"
   echo
   echo "| Part | Check | Result | Details |"
   echo "|---|---|---|---|"
@@ -190,6 +194,9 @@ fi
   echo "**Summary:** $PASS passed, $FAILED failed."
 } >> "$REPORT"
 echo
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  sed -i "s/$ACCOUNT_ID/************/g" "$REPORT"
+fi
 info "Report written to ${REPORT#"$ROOT_DIR"/}"
 if [[ "$FAILED" -eq 0 ]]; then
   ok "All $PASS checks passed"

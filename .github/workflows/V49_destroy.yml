@@ -1,0 +1,72 @@
+# V49 Examination - removes the whole Nordvik environment to stop all costs.
+# Manual only, with three safety catches:
+#   1. You must type the project name ("nordvik") in the confirm field
+#   2. The job runs in the "production" environment (waits for your approval if you added a reviewer)
+#   3. Only one deploy/destroy can run at a time (shared concurrency group)
+#
+# The GitHub deploy role (stack 07) is kept so the environment can be deployed again from GitHub.
+# Remove it from your own computer with: V49_Examination/scripts/V49_destroy.sh
+name: V49 destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "nordvik" to delete the whole environment'
+        required: true
+        default: ""
+      delete_snapshots:
+        description: "Also delete the final RDS snapshot (otherwise kept)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  destroy:
+    if: github.event.inputs.confirm == 'nordvik'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: eu-north-1
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          role-session-name: github-v49-destroy-${{ github.run_id }}
+
+      - name: Destroy
+        env:
+          DELETE_SNAPSHOTS: ${{ github.event.inputs.delete_snapshots }}
+        run: |
+          ARGS="--yes --keep-github"
+          if [ "$DELETE_SNAPSHOTS" = "true" ]; then ARGS="$ARGS --delete-snapshots"; fi
+          # shellcheck disable=SC2086 - word splitting of the argument list is intended
+          scripts/V49_destroy.sh $ARGS
+
+  wrong-confirmation:
+    if: github.event.inputs.confirm != 'nordvik'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop
+        run: |
+          echo "Nothing was deleted - type exactly: nordvik"
+          exit 1
