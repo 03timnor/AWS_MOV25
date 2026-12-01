@@ -39,6 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       AWS_REGION: eu-north-1
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
       CONFIG_FILE: /dev/null
     steps:
       - uses: actions/checkout@v5

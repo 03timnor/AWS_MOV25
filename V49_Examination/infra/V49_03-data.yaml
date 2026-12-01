@@ -41,9 +41,12 @@ Parameters:
       false = cheaper lab mode, inside the free tier.
   DbBackupRetentionDays:
     Type: Number
-    Default: 7
+    Default: 1
     MinValue: 1
     MaxValue: 35
+    Description: >-
+      Automated RDS snapshots (point-in-time restore). 1 day is the maximum on AWS Free plan accounts;
+      the 30-day requirement is met by the nightly dumps in the S3 backup bucket. Use 7 on a paid plan.
   DbDeletionProtection:
     Type: String
     Default: "false"

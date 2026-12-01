@@ -26,7 +26,8 @@ stack_parameters() {
     security)
       echo "ProjectName=$PROJECT" ;;
     data)
-      echo "ProjectName=$PROJECT BucketSuffix=$BUCKET_SUFFIX DbMultiAZ=$DB_MULTI_AZ DbInstanceClass=$DB_INSTANCE_CLASS" ;;
+      echo "ProjectName=$PROJECT BucketSuffix=$BUCKET_SUFFIX DbMultiAZ=$DB_MULTI_AZ DbInstanceClass=$DB_INSTANCE_CLASS" \
+           "DbBackupRetentionDays=$DB_BACKUP_RETENTION_DAYS" ;;
     iam)
       echo "ProjectName=$PROJECT AdminCidr=$ADMIN_CIDR RequireMfa=$REQUIRE_MFA ConsultantAccountId=$CONSULTANT_ACCOUNT_ID" \
            "ConsultantExternalId=$CONSULTANT_EXTERNAL_ID" ;;

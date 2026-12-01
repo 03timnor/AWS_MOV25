@@ -7,6 +7,8 @@
 #   3. GitHub > Settings > Secrets and variables > Actions > Variables:
 #        AWS_DEPLOY_ROLE_ARN, ALERT_EMAIL, ADMIN_CIDR (198.51.100.0/24 in production)
 #        ENABLE_WEEKLY_REFRESH = true   (optional - turns on the Monday image refresh)
+#        DB_MULTI_AZ = false            (optional - default true; set false only if the account does not allow Multi-AZ)
+#        DB_BACKUP_RETENTION_DAYS = 7   (optional - default 1, the Free plan maximum)
 #
 # The weekly run redeploys the app stack only. The AMI is resolved on every deploy, so new servers
 # start from the latest patched Amazon Linux image (rolling replacement, portal stays up).
@@ -44,6 +46,8 @@ jobs:
       AWS_REGION: eu-north-1
       ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
       ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
+      DB_BACKUP_RETENTION_DAYS: ${{ vars.DB_BACKUP_RETENTION_DAYS || '1' }}
       CONFIG_FILE: /dev/null
     steps:
       - uses: actions/checkout@v5
