@@ -4,12 +4,13 @@
 #
 # Usage:
 #   scripts/V49_alarm-test.sh cpu [--wait]      # 12 min of 100 % CPU on one server   -> nordvik-web-cpu-high
-#   scripts/V49_alarm-test.sh memory [--wait]   # holds memory at ~88 % for 12 min     -> nordvik-web-memory-high
+#   scripts/V49_alarm-test.sh memory [--wait]   # holds memory at ~90 % for 12 min     -> nordvik-web-memory-high
 #   scripts/V49_alarm-test.sh disk [--wait]     # fills the root disk to ~88 % for 15 min -> nordvik-web-disk-high
 #   scripts/V49_alarm-test.sh all [--wait]      # all three at once
 #   scripts/V49_alarm-test.sh status            # shows the state of all Nordvik alarms
 #
-# --wait   waits (max 20 min) until each alarm reaches ALARM and exits non-zero if one never does.
+# --wait   watches all alarms at once (max 20 min) and passes each one that went to ALARM, even if it
+#          has already recovered (read from the alarm history). Exits non-zero if one never fired.
 #          With RESULT_FILE set, one line per alarm is appended for the test report.
 set -euo pipefail
 source "$(dirname "$0")/V49_lib.sh"
@@ -25,18 +26,23 @@ echo "CPU stress started for 12 minutes on $(hostname)"
 EOS
 )
 
-# Allocates (and touches) enough memory to reach ~88 % used - never more, so the server is not OOM-killed
+# Holds memory at ~90 % used for 12 minutes - never more, so the server is not OOM-killed.
+# The pages are rewritten every few seconds: otherwise the kernel moves the idle block to swap
+# and the measured memory use drops back (seen in testing: 67 % instead of 88 %).
 MEMORY_SCRIPT=$(cat <<'EOS'
 cat > /var/tmp/nordvik-mem-test.py <<'PY'
 import time
 info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
 total, available = info["MemTotal"], info["MemAvailable"]
-need = int(total * 0.88) - (total - available)
-if need > 0:
-    block = bytearray(need)
-    for i in range(0, need, 4096):
-        block[i] = 1
-time.sleep(720)
+need = int(total * 0.90) - (total - available)
+block = bytearray(max(need, 0))
+end = time.time() + 720
+value = 0
+while time.time() < end:
+    value = (value + 1) % 256
+    for i in range(0, len(block), 4096):
+        block[i] = value
+    time.sleep(3)
 PY
 setsid nohup timeout 740 python3 /var/tmp/nordvik-mem-test.py >/dev/null 2>&1 &
 echo "Memory stress started for 12 minutes on $(hostname)"
@@ -58,24 +64,37 @@ alarm_state() {
   aws cloudwatch describe-alarms --alarm-names "$1" --query 'MetricAlarms[0].StateValue' --output text
 }
 
-# wait_for_alarm <alarm-name> - polls until ALARM (max 20 min)
-wait_for_alarm() {
-  local name="$1" state started elapsed
-  started=$(date +%s)
-  while true; do
-    state="$(alarm_state "$name")"
+# went_to_alarm <alarm-name> <since ISO-8601> - prints the time of the first OK->ALARM change since then.
+# Reads the alarm history, so an alarm that fired and has already recovered still counts.
+went_to_alarm() {
+  aws cloudwatch describe-alarm-history --alarm-name "$1" --history-item-type StateUpdate \
+    --start-date "$2" --query "AlarmHistoryItems[?contains(HistorySummary, 'to ALARM')].Timestamp | [-1]" \
+    --output text 2>/dev/null
+}
+
+# wait_for_alarms <name...> - watches all alarms at the same time (max 20 min)
+wait_for_alarms() {
+  local name stamp elapsed reason pending=("$@") still
+  local started; started=$(date +%s)
+  while (( ${#pending[@]} > 0 )); do
+    still=()
     elapsed=$(( $(date +%s) - started ))
-    if [[ "$state" == "ALARM" ]]; then
-      ok "$name reached ALARM after $((elapsed / 60)) min $((elapsed % 60)) s - e-mail sent to the operations topic"
-      [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | PASS | ALARM after $((elapsed / 60)) min $((elapsed % 60)) s |" >> "$RESULT_FILE"
-      return 0
-    fi
-    if (( elapsed > 1200 )); then
-      fail "$name did not reach ALARM within 20 minutes (state: $state)"
-      [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | still $state after 20 min |" >> "$RESULT_FILE"
-      return 1
-    fi
-    sleep 30
+    for name in "${pending[@]}"; do
+      stamp="$(went_to_alarm "$name" "$TEST_START")"
+      if [[ -n "$stamp" && "$stamp" != "None" ]]; then
+        ok "$name went to ALARM at $stamp (about $((elapsed / 60)) min after start) - e-mail sent to the operations topic"
+        [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | PASS | ALARM at $stamp, about $((elapsed / 60)) min after the stress started |" >> "$RESULT_FILE"
+      elif (( elapsed > 1200 )); then
+        reason="$(aws cloudwatch describe-alarms --alarm-names "$name" --query 'MetricAlarms[0].StateReason' --output text)"
+        fail "$name did not go to ALARM within 20 minutes - $reason"
+        [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM within 20 min: ${reason//|//} |" >> "$RESULT_FILE"
+        FAILED=$((FAILED + 1))
+      else
+        still+=("$name")
+      fi
+    done
+    pending=("${still[@]+"${still[@]}"}")
+    (( ${#pending[@]} > 0 )) && sleep 30
   done
 }
 
@@ -97,6 +116,7 @@ esac
 
 INSTANCE="$(web_instance_ids | awk '{print $1}')"
 [[ -n "$INSTANCE" && "$INSTANCE" != "None" ]] || die "No web server in service"
+TEST_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 info "Running $TEST test on $INSTANCE via Systems Manager Run Command"
 run_on_instance "$INSTANCE" "$SCRIPT"
 ok "Test started - alarms normally fire within 5-10 minutes"
@@ -104,9 +124,7 @@ ok "Test started - alarms normally fire within 5-10 minutes"
 
 if [[ "$WAIT" == "true" ]]; then
   FAILED=0
-  for alarm in "${ALARMS[@]}"; do
-    wait_for_alarm "$alarm" || FAILED=$((FAILED + 1))
-  done
+  wait_for_alarms "${ALARMS[@]}"
   exit "$FAILED"
 fi
 info "Watch with: $0 status"
