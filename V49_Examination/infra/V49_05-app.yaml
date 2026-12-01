@@ -351,6 +351,10 @@ Resources:
               # so the cause can be read even after the instance has been terminated.
               signal() {
                 if [ "$1" != "0" ]; then
+                  { echo "----- service status -----"
+                    systemctl --no-pager status php-fpm httpd 2>&1 | tail -30
+                    echo "----- journal -----"
+                    journalctl --no-pager -u php-fpm -u httpd -n 60 2>&1; } >> /var/log/nordvik-bootstrap.log
                   aws s3 cp /var/log/nordvik-bootstrap.log \
                     "s3://$BACKUP_BUCKET/files/bootstrap-failures/$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).log" --region "$REGION" || true
                 fi
@@ -489,8 +493,14 @@ Resources:
               post_max_size = 64M
               max_execution_time = 60
               INI
-              # t3.micro has 1 GiB RAM - cap PHP workers so memory stays below the 80 percent alarm
-              sed -i -e 's/^pm.max_children = .*/pm.max_children = 10/' /etc/php-fpm.d/www.conf
+              # t3.micro has 1 GiB RAM - cap PHP workers so memory stays below the 80 percent alarm.
+              # All four values must be consistent (max_spare_servers may not exceed max_children).
+              sed -i -e 's/^pm.max_children = .*/pm.max_children = 10/' \
+                     -e 's/^pm.start_servers = .*/pm.start_servers = 3/' \
+                     -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 2/' \
+                     -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 5/' /etc/php-fpm.d/www.conf
+              php-fpm -t
+              httpd -t
               systemctl enable --now php-fpm httpd
 
               echo "== 7/8 Central monitoring (CloudWatch agent) and daily backup"
