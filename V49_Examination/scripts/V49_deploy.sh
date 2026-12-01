@@ -22,7 +22,7 @@ stack_parameters() {
     budget)
       echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL MonthlyBudgetUsd=$MONTHLY_BUDGET_USD" ;;
     network)
-      echo "ProjectName=$PROJECT NatType=$NAT_TYPE" ;;
+      echo "ProjectName=$PROJECT NatType=$NAT_TYPE NatInstanceType=$NAT_INSTANCE_TYPE" ;;
     security)
       echo "ProjectName=$PROJECT" ;;
     data)
@@ -48,6 +48,17 @@ deploy_stack() {
   template="$INFRA_DIR/$(template_for "$key")" || die "Unknown stack: $key"
   name="$(stack_name "$key")"
   info "Deploying $name ($(basename "$template")) in $(region_for "$key")"
+
+  # A stack whose first creation failed is stuck in ROLLBACK_COMPLETE and cannot be updated - remove it first
+  local status
+  status="$(aws cloudformation describe-stacks --region "$(region_for "$key")" --stack-name "$name" \
+    --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)"
+  if [[ "$status" == "ROLLBACK_COMPLETE" ]]; then
+    warn "$name is in ROLLBACK_COMPLETE after a failed first create - deleting it before retrying"
+    aws cloudformation delete-stack --region "$(region_for "$key")" --stack-name "$name"
+    aws cloudformation wait stack-delete-complete --region "$(region_for "$key")" --stack-name "$name"
+  fi
+
   # shellcheck disable=SC2046
   aws cloudformation deploy \
     --region "$(region_for "$key")" \
