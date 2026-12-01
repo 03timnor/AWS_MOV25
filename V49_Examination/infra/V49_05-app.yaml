@@ -347,8 +347,16 @@ Resources:
               WP_LOCALE="${WordPressLocale}"
               PROJECT="${ProjectName}"
 
-              signal() { /opt/aws/bin/cfn-signal -e "$1" --stack "$STACK" --resource WebAutoScalingGroup --region "$REGION" || true; }
-              trap 'signal 1' ERR
+              # On failure: copy this log to the backup bucket (files/bootstrap-failures/) before signalling,
+              # so the cause can be read even after the instance has been terminated.
+              signal() {
+                if [ "$1" != "0" ]; then
+                  aws s3 cp /var/log/nordvik-bootstrap.log \
+                    "s3://$BACKUP_BUCKET/files/bootstrap-failures/$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).log" --region "$REGION" || true
+                fi
+                /opt/aws/bin/cfn-signal -e "$1" --stack "$STACK" --resource WebAutoScalingGroup --region "$REGION" || true
+              }
+              trap 'echo "BOOTSTRAP FAILED at line $LINENO: $BASH_COMMAND"; signal 1' ERR
 
               echo "== 1/8 Installing packages"
               dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-opcache \

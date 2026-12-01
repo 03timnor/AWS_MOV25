@@ -79,6 +79,7 @@ Resources:
                 Action:
                   - elasticfilesystem:ClientMount
                   - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:ClientRootAccess   # bootstrap runs as root on the shared file system
                 Resource:
                   Fn::ImportValue: !Sub ${ProjectName}-FileSystemArn
               - Effect: Allow

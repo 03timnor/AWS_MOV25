@@ -193,6 +193,8 @@ Resources:
             Action:
               - elasticfilesystem:ClientMount
               - elasticfilesystem:ClientWrite
+              # Without root access EFS squashes root to nobody and the bootstrap cannot create folders
+              - elasticfilesystem:ClientRootAccess
             Condition:
               Bool:
                 elasticfilesystem:AccessedViaMountTarget: "true"
