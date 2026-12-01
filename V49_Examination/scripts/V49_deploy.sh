@@ -59,6 +59,22 @@ deploy_stack() {
     aws cloudformation wait stack-delete-complete --region "$(region_for "$key")" --stack-name "$name"
   fi
 
+  # The backup bucket has DeletionPolicy Retain, so a failed first create of the data stack leaves it
+  # behind and the next attempt fails with "already exists". Remove it only if it is empty.
+  if [[ "$key" == "data" && ( -z "$status" || "$status" == "ROLLBACK_COMPLETE" ) ]]; then
+    local bucket="$PROJECT-backup-$BUCKET_SUFFIX" objects
+    if aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+      objects="$(aws s3api list-object-versions --bucket "$bucket" --no-paginate --max-keys 1 \
+        --query 'length(not_null(Versions, `[]`))' --output text 2>/dev/null || echo 1)"
+      if [[ "$objects" == "0" ]]; then
+        warn "Removing empty bucket $bucket left behind by an earlier failed attempt"
+        aws s3api delete-bucket --bucket "$bucket"
+      else
+        die "Bucket $bucket already exists and is not empty - change BUCKET_SUFFIX or empty it first"
+      fi
+    fi
+  fi
+
   # shellcheck disable=SC2046
   aws cloudformation deploy \
     --region "$(region_for "$key")" \

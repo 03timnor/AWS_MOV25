@@ -103,10 +103,11 @@ Resources:
       DBParameterGroupName: !Sub ${ProjectName}-db-params
       Description: Nordvik MariaDB - TLS required, slow query log enabled
       Family: !Sub mariadb${DbEngineVersion}
+      # MariaDB 11 parameter names (slow_query_log / long_query_time were renamed)
       Parameters:
         require_secure_transport: "1"
-        slow_query_log: "1"
-        long_query_time: "2"
+        log_slow_query: "1"
+        log_slow_query_time: "2"
         log_output: FILE
         character_set_server: utf8mb4
         collation_server: utf8mb4_unicode_ci
