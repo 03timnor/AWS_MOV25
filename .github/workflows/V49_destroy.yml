@@ -60,7 +60,7 @@ jobs:
           ARGS="--yes --keep-github"
           if [ "$DELETE_SNAPSHOTS" = "true" ]; then ARGS="$ARGS --delete-snapshots"; fi
           # shellcheck disable=SC2086 - word splitting of the argument list is intended
-          scripts/V49_destroy.sh $ARGS
+          bash scripts/V49_destroy.sh $ARGS
 
   wrong-confirmation:
     if: github.event.inputs.confirm != 'nordvik'

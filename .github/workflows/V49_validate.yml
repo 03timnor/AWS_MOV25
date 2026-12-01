@@ -37,4 +37,4 @@ jobs:
           sudo apt-get update && sudo apt-get install -y shellcheck
 
       - name: Lint CloudFormation and scripts
-        run: scripts/V49_validate.sh --offline
+        run: bash scripts/V49_validate.sh --offline

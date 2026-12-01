@@ -40,24 +40,24 @@ run() {
 
 # The environment must be healthy before anything is broken on purpose
 info "Pre-check: environment healthy?"
-if ! "$SCRIPTS/V49_verify.sh" --skip-instance-tests >/dev/null 2>&1; then
+if ! bash "$SCRIPTS/V49_verify.sh" --skip-instance-tests >/dev/null 2>&1; then
   warn "V49_verify.sh reports failures before the tests - results may be misleading"
 fi
 
 case "$TEST" in
-  backup)     run "Backup" "$SCRIPTS/V49_backup-now.sh" ;;
-  alarms)     run "Alarms" "$SCRIPTS/V49_alarm-test.sh" all --wait ;;
-  load)       run "Load / scaling" "$SCRIPTS/V49_load-test.sh" 120 20 ;;
-  az-failure) run "AZ failure" "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG ;;
+  backup)     run "Backup" bash "$SCRIPTS/V49_backup-now.sh" ;;
+  alarms)     run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait ;;
+  load)       run "Load / scaling" bash "$SCRIPTS/V49_load-test.sh" 120 20 ;;
+  az-failure) run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG ;;
   all)
-    run "Backup" "$SCRIPTS/V49_backup-now.sh"
-    run "Alarms" "$SCRIPTS/V49_alarm-test.sh" all --wait
+    run "Backup" bash "$SCRIPTS/V49_backup-now.sh"
+    run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait
     info "Letting the stressed server recover (5 min) before the load test"
     sleep 300
-    run "Load / scaling" "$SCRIPTS/V49_load-test.sh" 120 20
-    run "AZ failure" "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG
+    run "Load / scaling" bash "$SCRIPTS/V49_load-test.sh" 120 20
+    run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG
     info "Final full verification after all tests"
-    if "$SCRIPTS/V49_verify.sh"; then
+    if bash "$SCRIPTS/V49_verify.sh"; then
       echo "| Verify | All configuration checks after the tests | PASS | see verification report |" >> "$RESULT_FILE"
     else
       echo "| Verify | All configuration checks after the tests | **FAIL** | see verification report |" >> "$RESULT_FILE"

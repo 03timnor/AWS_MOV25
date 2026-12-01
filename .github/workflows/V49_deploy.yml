@@ -59,7 +59,7 @@ jobs:
       - name: Validate templates and scripts
         run: |
           pip install cfn-lint
-          scripts/V49_validate.sh --offline
+          bash scripts/V49_validate.sh --offline
 
       - name: AWS credentials via OIDC (no stored keys)
         uses: aws-actions/configure-aws-credentials@v5
@@ -77,14 +77,14 @@ jobs:
         run: |
           test -n "$ADMIN_CIDR" || { echo "Set the ADMIN_CIDR repository variable"; exit 1; }
           if [ "$EVENT" = "schedule" ]; then
-            scripts/V49_deploy.sh app
+            bash scripts/V49_deploy.sh app
           else
             # shellcheck disable=SC2086 - word splitting of the stack list is intended
-            scripts/V49_deploy.sh $STACKS
+            bash scripts/V49_deploy.sh $STACKS
           fi
 
       - name: Verify
-        run: scripts/V49_verify.sh --skip-instance-tests
+        run: bash scripts/V49_verify.sh --skip-instance-tests
 
       - name: Upload verification report
         if: always()

@@ -19,7 +19,7 @@ fi
 
 info "Setting the administrative network to $ADMIN_CIDR"
 export ADMIN_CIDR
-"$(dirname "$0")/V49_deploy.sh" iam app
+bash "$(dirname "$0")/V49_deploy.sh" iam app
 
 # Keep the config file in sync so the next full deploy does not revert the change
 if [[ -f "$CONFIG_FILE" ]]; then

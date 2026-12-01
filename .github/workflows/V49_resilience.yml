@@ -61,13 +61,13 @@ jobs:
         run: |
           DB_FLAG=""
           if [ "$WITH_DB" = "true" ] && [ "$DB_MULTI_AZ" = "true" ]; then DB_FLAG="--with-db-failover"; fi
-          scripts/V49_resilience-test.sh "$TEST" $DB_FLAG
+          bash scripts/V49_resilience-test.sh "$TEST" $DB_FLAG
 
       - name: Show report on the summary page
         if: always()
         run: |
           for report in docs/resilience-*.md docs/verification-*.md; do
-            [ -f "$report" ] && { cat "$report"; echo; } >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$report" ]; then { cat "$report"; echo; } >> "$GITHUB_STEP_SUMMARY"; fi
           done
 
       - name: Save reports

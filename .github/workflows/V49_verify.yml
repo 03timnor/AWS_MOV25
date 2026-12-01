@@ -57,16 +57,16 @@ jobs:
           INSTANCE_TESTS: ${{ github.event_name == 'schedule' || github.event.inputs.instance_tests == 'true' }}
         run: |
           if [ "$INSTANCE_TESTS" = "true" ]; then
-            scripts/V49_verify.sh
+            bash scripts/V49_verify.sh
           else
-            scripts/V49_verify.sh --skip-instance-tests
+            bash scripts/V49_verify.sh --skip-instance-tests
           fi
 
       - name: Show report on the summary page
         if: always()
         run: |
           for report in docs/verification-*.md; do
-            [ -f "$report" ] && cat "$report" >> "$GITHUB_STEP_SUMMARY"
+            if [ -f "$report" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
           done
 
       - name: Save report
