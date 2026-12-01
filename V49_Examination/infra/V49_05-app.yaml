@@ -437,8 +437,18 @@ Resources:
                 $WP theme install twentytwentyfive --activate || $WP theme install twentytwentyfour --activate
                 [ "$WP_LOCALE" = "en_US" ] || $WP language core install "$WP_LOCALE" --activate
                 $WP rewrite structure '/%postname%/'
-                $WP option update blog_public 0
                 chown -R apache:apache /mnt/efs/wp-content
+              fi
+              # Keep the portal out of search engines on every boot (noindex meta + robots.txt "Disallow: /")
+              $WP option update blog_public 0
+              # Static "under construction" start page - idempotent, so it is also added to existing sites
+              if ! $WP post list --post_type=page --name=under-construction --field=ID | grep -q .; then
+                PAGE_ID=$($WP post create --porcelain --post_type=page --post_status=publish \
+                  --post_name=under-construction --post_title="Nordvik Fastigheter - Hyresgästportal" \
+                  --post_content="<p><strong>Webbplatsen är under konstruktion.</strong> Hyresgästportalen öppnar snart. Kontakta Nordvik Fastigheter som vanligt under tiden.</p><p><em>This site is under construction. The tenant portal will open soon.</em></p>")
+                $WP option update show_on_front page
+                $WP option update page_on_front "$PAGE_ID"
+                $WP post delete 1 --force || true
               fi
               flock -u 9
 
@@ -484,6 +494,8 @@ Resources:
                   Header always set X-Content-Type-Options "nosniff"
                   Header always set X-Frame-Options "SAMEORIGIN"
                   Header always set Referrer-Policy "strict-origin-when-cross-origin"
+                  # Not indexed by search engines - also covers images and documents in uploads
+                  Header always set X-Robots-Tag "noindex, nofollow"
               </IfModule>
               CONF
               cat > /etc/php.d/99-nordvik.ini <<'INI'
