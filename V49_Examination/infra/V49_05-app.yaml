@@ -381,7 +381,10 @@ Resources:
               chmod 755 /usr/local/bin/wp
               WP="/usr/local/bin/wp --allow-root --path=/var/www/html"
               rm -rf /var/www/html && mkdir -p /var/www/html
-              $WP core download --version="$WP_VERSION" --locale="$WP_LOCALE" --skip-content
+              # Official tarball (no PHP zip extension needed); wp-content is replaced by the shared EFS copy
+              if [ "$WP_VERSION" = "latest" ]; then WP_URL="https://wordpress.org/latest.tar.gz"; else WP_URL="https://wordpress.org/wordpress-$WP_VERSION.tar.gz"; fi
+              curl -fsSL --retry 5 "$WP_URL" | tar -xz -C /var/www/html --strip-components=1
+              rm -rf /var/www/html/wp-content
               ln -sfn /mnt/efs/wp-content /var/www/html/wp-content
 
               echo "== 5/8 Writing configuration"
