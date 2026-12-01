@@ -22,9 +22,9 @@ newest() {
     --query 'sort_by(Contents, &LastModified)[-1].[Key, Size, LastModified]' --output text 2>/dev/null || true
 }
 age_minutes() {
-  local then
-  then="$(date -u -d "$1" +%s 2>/dev/null || echo 0)"
-  echo $(( ( $(date -u +%s) - then ) / 60 ))
+  local stamp
+  stamp="$(date -u -d "$1" +%s 2>/dev/null || echo 0)"
+  echo $(( ( $(date -u +%s) - stamp ) / 60 ))
 }
 
 read -r DB_KEY DB_SIZE DB_TIME <<<"$(newest db/)"

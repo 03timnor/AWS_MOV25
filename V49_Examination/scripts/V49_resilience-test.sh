@@ -20,7 +20,8 @@ SCRIPTS="$(dirname "$0")"
 [[ "$TEST" =~ ^(all|backup|alarms|load|az-failure)$ ]] || die "Usage: $0 all|backup|alarms|load|az-failure [--with-db-failover]"
 
 mkdir -p "$ROOT_DIR/docs"
-export RESULT_FILE="$ROOT_DIR/docs/resilience-$(date +%Y-%m-%d-%H%M).md"
+RESULT_FILE="$ROOT_DIR/docs/resilience-$(date +%Y-%m-%d-%H%M).md"
+export RESULT_FILE
 {
   echo "# Resilience test report - Nordvik tenant portal"
   echo
