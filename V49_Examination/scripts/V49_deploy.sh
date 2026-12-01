@@ -38,7 +38,8 @@ stack_parameters() {
     monitoring)
       echo "ProjectName=$PROJECT" ;;
     github)
-      echo "ProjectName=$PROJECT GitHubOwner=$GITHUB_OWNER GitHubRepo=$GITHUB_REPO CreateOidcProvider=$CREATE_OIDC_PROVIDER" ;;
+      echo "ProjectName=$PROJECT GitHubOwner=$GITHUB_OWNER GitHubRepo=$GITHUB_REPO CreateOidcProvider=$CREATE_OIDC_PROVIDER" \
+           "GitHubOwnerId=$GITHUB_OWNER_ID GitHubRepoId=$GITHUB_REPO_ID" ;;
   esac
 }
 

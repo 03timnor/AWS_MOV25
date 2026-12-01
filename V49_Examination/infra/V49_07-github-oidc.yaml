@@ -16,6 +16,19 @@ Parameters:
     Type: String
     Default: AWS_MOV25
     Description: Repository name (without owner).
+  GitHubOwnerId:
+    Type: String
+    Default: "318544287"
+    AllowedPattern: "^$|^[0-9]+$"
+    Description: >-
+      Numeric GitHub ID of the owner. GitHub puts it in the token subject
+      (repo:OWNER@OWNER_ID/REPO@REPO_ID:...). Pinning the IDs means a deleted and re-created
+      repository with the same name can never use this role. Empty = name-only subject.
+  GitHubRepoId:
+    Type: String
+    Default: "1418507376"
+    AllowedPattern: "^$|^[0-9]+$"
+    Description: Numeric GitHub ID of the repository (see GitHubOwnerId).
   CreateOidcProvider:
     Type: String
     Default: "true"
@@ -24,6 +37,9 @@ Parameters:
 
 Conditions:
   CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+  UseImmutableIds: !And
+    - !Not [!Equals [!Ref GitHubOwnerId, ""]]
+    - !Not [!Equals [!Ref GitHubRepoId, ""]]
 
 Resources:
   GitHubOidcProvider:
@@ -55,10 +71,13 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-              StringLike:
-                token.actions.githubusercontent.com:sub:
-                  - !Sub repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main
-                  - !Sub repo:${GitHubOwner}/${GitHubRepo}:environment:production
+                # Only the main branch or the protected "production" environment of this exact repository
+                token.actions.githubusercontent.com:sub: !If
+                  - UseImmutableIds
+                  - - !Sub repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:ref:refs/heads/main
+                    - !Sub repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:environment:production
+                  - - !Sub repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main
+                    - !Sub repo:${GitHubOwner}/${GitHubRepo}:environment:production
       ManagedPolicyArns:
         - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
       Policies:
