@@ -7,9 +7,9 @@
 #
 #   backup      run the backup now and check it reached S3                       ~2 min
 #   alarms      stress CPU, memory and disk; wait for all three alarms (e-mails)  ~10-15 min
-#   load        120 visitors (5 s think time); Auto Scaling must add servers      ~20 min
+#   load        month-end peak (120 real visitors) + stress until it scales out   ~22 min
 #   az-failure  lose one AZ (optionally also fail over the database)              ~15-30 min
-#   all         everything above, then a full V49_verify.sh                       ~60-80 min
+#   all         everything above, then a full V49_verify.sh                       ~80-100 min
 set -uo pipefail
 source "$(dirname "$0")/V49_lib.sh"
 require_cli
@@ -47,14 +47,19 @@ fi
 case "$TEST" in
   backup)     run "Backup" bash "$SCRIPTS/V49_backup-now.sh" ;;
   alarms)     run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait ;;
-  load)       run "Load / scaling" bash "$SCRIPTS/V49_load-test.sh" 120 20 5 ;;
+  load)
+    run "Month-end peak" bash "$SCRIPTS/V49_load-test.sh" 120 10 5
+    run "Scale-out (stress)" bash "$SCRIPTS/V49_load-test.sh" 120 12 0 ;;
   az-failure) run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG ;;
   all)
     run "Backup" bash "$SCRIPTS/V49_backup-now.sh"
     run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait
     info "Letting the stressed server recover (5 min) before the load test"
     sleep 300
-    run "Load / scaling" bash "$SCRIPTS/V49_load-test.sh" 120 20 5
+    run "Month-end peak" bash "$SCRIPTS/V49_load-test.sh" 120 10 5
+    run "Scale-out (stress)" bash "$SCRIPTS/V49_load-test.sh" 120 12 0
+    info "Letting the servers calm down (5 min) before the AZ test"
+    sleep 300
     run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG
     info "Final full verification after all tests"
     if bash "$SCRIPTS/V49_verify.sh"; then

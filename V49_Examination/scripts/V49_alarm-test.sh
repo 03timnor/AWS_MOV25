@@ -4,7 +4,7 @@
 #
 # Usage:
 #   scripts/V49_alarm-test.sh cpu [--wait]      # 12 min of 100 % CPU on one server   -> nordvik-web-cpu-high
-#   scripts/V49_alarm-test.sh memory [--wait]   # holds memory at ~90 % for 12 min     -> nordvik-web-memory-high
+#   scripts/V49_alarm-test.sh memory [--wait]   # holds memory at ~88 % for 12 min (swap off) -> nordvik-web-memory-high
 #   scripts/V49_alarm-test.sh disk [--wait]     # fills the root disk to ~88 % for 15 min -> nordvik-web-disk-high
 #   scripts/V49_alarm-test.sh all [--wait]      # all three at once
 #   scripts/V49_alarm-test.sh status            # shows the state of all Nordvik alarms
@@ -26,15 +26,16 @@ echo "CPU stress started for 12 minutes on $(hostname)"
 EOS
 )
 
-# Holds memory at ~90 % used for 12 minutes - never more, so the server is not OOM-killed.
-# The pages are rewritten every few seconds: otherwise the kernel moves the idle block to swap
-# and the measured memory use drops back (seen in testing: 67 % instead of 88 %).
+# Holds memory at ~88 % used for 12 minutes. Swap is switched off during the test and back on afterwards:
+# with swap the kernel pushes other processes out to disk and memory use levels off around 70 % (seen in
+# testing) - good for production, but then the alarm cannot be triggered. 88 % leaves 12 % free, so
+# nothing is OOM-killed. Pages are rewritten every few seconds so they stay in RAM.
 MEMORY_SCRIPT=$(cat <<'EOS'
 cat > /var/tmp/nordvik-mem-test.py <<'PY'
 import time
 info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
 total, available = info["MemTotal"], info["MemAvailable"]
-need = int(total * 0.90) - (total - available)
+need = int(total * 0.88) - (total - available)
 block = bytearray(max(need, 0))
 end = time.time() + 720
 value = 0
@@ -44,8 +45,8 @@ while time.time() < end:
         block[i] = value
     time.sleep(3)
 PY
-setsid nohup timeout 740 python3 /var/tmp/nordvik-mem-test.py >/dev/null 2>&1 &
-echo "Memory stress started for 12 minutes on $(hostname)"
+setsid nohup sh -c 'swapoff -a; timeout 740 python3 /var/tmp/nordvik-mem-test.py; swapon -a' >/dev/null 2>&1 &
+echo "Memory stress started for 12 minutes on $(hostname) (swap off during the test)"
 EOS
 )
 

@@ -77,18 +77,21 @@ for _ in $(seq 1 60); do
   [[ "$left" == "0" ]] && break
 done
 
+DB_AZ_AFTER="$DB_AZ_BEFORE"
 if [[ "$WITH_DB" == "true" ]]; then
-  # The reboot starts asynchronously - wait until it has really begun, then until it is finished
-  for _ in $(seq 1 24); do
-    status="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" --query 'DBInstances[0].DBInstanceStatus' --output text)"
-    [[ "$status" != "available" ]] && break
-    sleep 5
+  # The failover can start several minutes after the API call - wait until the primary has moved
+  info "Waiting for the database to move away from $DB_AZ_BEFORE (max 15 min)"
+  for _ in $(seq 1 90); do
+    DB_AZ_AFTER="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" \
+      --query 'DBInstances[0].AvailabilityZone' --output text)"
+    [[ "$DB_AZ_AFTER" != "$DB_AZ_BEFORE" ]] && break
+    sleep 10
   done
-  info "Database status during failover: $status"
   aws rds wait db-instance-available --db-instance-identifier "$PROJECT-db"
+  info "Database primary: $DB_AZ_BEFORE -> $DB_AZ_AFTER"
+  aws rds describe-events --source-type db-instance --source-identifier "$PROJECT-db" --duration 30 \
+    --query "Events[?contains(Message, 'ailover')].[Date, Message]" --output text || true
 fi
-DB_AZ_AFTER="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" \
-  --query 'DBInstances[0].AvailabilityZone' --output text)"
 sleep 30
 kill "$PROBE_PID" 2>/dev/null || true
 
@@ -99,13 +102,21 @@ ok "Probes: $total   HTTP 200: $good   availability during the AZ loss: $availab
 grep -v ' 200$' "$PROBES" | head -20 || true
 
 restore
-info "Waiting until servers run in both AZs again (rebalancing, max 20 min)"
-for _ in $(seq 1 40); do
-  [[ "$(azs_in_service)" -ge 2 ]] && break
+healthy_targets() {
+  local tg
+  tg="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  aws elbv2 describe-target-health --target-group-arn "$tg" \
+    --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text
+}
+MIN_GROUP_SIZE="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query "AutoScalingGroups[0].MinSize" --output text)"
+info "Waiting until servers run in both AZs and pass the load balancer health check (max 25 min)"
+for _ in $(seq 1 50); do
+  [[ "$(azs_in_service)" -ge 2 && "$(healthy_targets)" -ge "$MIN_GROUP_SIZE" ]] && break
   sleep 30
 done
-BOTH_AZS=false; [[ "$(azs_in_service)" -ge 2 ]] && BOTH_AZS=true
-ok "Servers in service in $(azs_in_service) AZ(s) after restore"
+BOTH_AZS=false; [[ "$(azs_in_service)" -ge 2 && "$(healthy_targets)" -ge "$MIN_GROUP_SIZE" ]] && BOTH_AZS=true
+ok "After restore: servers in $(azs_in_service) AZ(s), $(healthy_targets) healthy behind the ALB"
 
 PASSED=false; awk -v a="$availability" -v t="$THRESHOLD" 'BEGIN { exit !(a >= t) }' && PASSED=true
 
@@ -115,6 +126,6 @@ if [[ -n "${RESULT_FILE:-}" ]]; then
     DB_OK=false; [[ "$DB_AZ_AFTER" != "$DB_AZ_BEFORE" ]] && DB_OK=true
     echo "| Availability | Database failed over to the standby AZ | $([[ $DB_OK == true ]] && echo PASS || echo '**FAIL**') | $DB_AZ_BEFORE -> $DB_AZ_AFTER |" >> "$RESULT_FILE"
   fi
-  echo "| Availability | Servers back in both AZs after the test | $([[ $BOTH_AZS == true ]] && echo PASS || echo '**FAIL**') | rebalanced by Auto Scaling |" >> "$RESULT_FILE"
+  echo "| Availability | Servers back in both AZs and healthy after the test | $([[ $BOTH_AZS == true ]] && echo PASS || echo '**FAIL**') | $(azs_in_service) AZs, $(healthy_targets) healthy targets |" >> "$RESULT_FILE"
 fi
 [[ "$PASSED" == "true" ]]
