@@ -366,7 +366,13 @@ Resources:
               }
               trap 'echo "BOOTSTRAP FAILED at line $LINENO: $BASH_COMMAND"; signal 1' ERR
 
-              echo "== 1/8 Installing packages"
+              echo "== 1/8 Swap and packages"
+              # 1 GiB swap as a safety margin on a 1 GiB server - short memory peaks slow down instead of crashing
+              if [ ! -f /swapfile ]; then
+                fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+                echo "/swapfile none swap defaults 0 0" >> /etc/fstab
+                sysctl -w vm.swappiness=10 && echo "vm.swappiness = 10" > /etc/sysctl.d/90-swap.conf
+              fi
               dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-opcache \
                 amazon-efs-utils amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
 
@@ -509,12 +515,22 @@ Resources:
               post_max_size = 64M
               max_execution_time = 60
               INI
-              # t3.micro has 1 GiB RAM - cap PHP workers so memory stays below the 80 percent alarm.
-              # All four values must be consistent (max_spare_servers may not exceed max_children).
-              sed -i -e 's/^pm.max_children = .*/pm.max_children = 10/' \
-                     -e 's/^pm.start_servers = .*/pm.start_servers = 3/' \
-                     -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 2/' \
-                     -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 5/' /etc/php-fpm.d/www.conf
+              # t3.micro has 1 GiB RAM. Each WordPress PHP worker uses 60-90 MB, so 6 workers plus Apache,
+              # the CloudWatch agent and the OS fit without the kernel's OOM killer stopping services
+              # under load. Workers are recycled after 500 requests to release leaked memory.
+              # All values must be consistent (max_spare_servers may not exceed max_children).
+              sed -i -e 's/^pm.max_children = .*/pm.max_children = 6/' \
+                     -e 's/^pm.start_servers = .*/pm.start_servers = 2/' \
+                     -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 1/' \
+                     -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 3/' \
+                     -e 's/^;*pm.max_requests = .*/pm.max_requests = 500/' /etc/php-fpm.d/www.conf
+              grep -q '^pm.max_requests' /etc/php-fpm.d/www.conf || echo 'pm.max_requests = 500' >> /etc/php-fpm.d/www.conf
+              # Self-healing: systemd restarts Apache or PHP-FPM if they ever die
+              for svc in php-fpm httpd; do
+                mkdir -p "/etc/systemd/system/$svc.service.d"
+                printf '[Service]\nRestart=always\nRestartSec=5\n' > "/etc/systemd/system/$svc.service.d/restart.conf"
+              done
+              systemctl daemon-reload
               php-fpm -t
               httpd -t
               systemctl enable --now php-fpm httpd

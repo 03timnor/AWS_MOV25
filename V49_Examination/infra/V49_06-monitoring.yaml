@@ -57,19 +57,22 @@ Resources:
       AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
       OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
 
+  # Memory and disk come from the CloudWatch agent with per-instance dimensions. A Metrics Insights
+  # query takes the highest value across all servers in the group, so the alarm works no matter
+  # which instances exist right now (the ASG-only rollup metric proved unreliable in testing).
   WebMemoryHighAlarm:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${ProjectName}-web-memory-high
       AlarmDescription: !Sub A web server uses more than ${MemoryThreshold} percent memory
-      Namespace: CWAgent
-      MetricName: mem_used_percent
-      Dimensions:
-        - Name: AutoScalingGroupName
-          Value:
-            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
-      Statistic: Maximum
-      Period: 300
+      Metrics:
+        - Id: memory
+          Expression: !Sub
+            - "SELECT MAX(mem_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'"
+            - Asg:
+                Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Period: 300
+          ReturnData: true
       EvaluationPeriods: 1
       Threshold: !Ref MemoryThreshold
       ComparisonOperator: GreaterThanThreshold
@@ -82,14 +85,14 @@ Resources:
     Properties:
       AlarmName: !Sub ${ProjectName}-web-disk-high
       AlarmDescription: !Sub The root disk of a web server is more than ${DiskThreshold} percent full
-      Namespace: CWAgent
-      MetricName: disk_used_percent
-      Dimensions:
-        - Name: AutoScalingGroupName
-          Value:
-            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
-      Statistic: Maximum
-      Period: 300
+      Metrics:
+        - Id: disk
+          Expression: !Sub
+            - "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'"
+            - Asg:
+                Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Period: 300
+          ReturnData: true
       EvaluationPeriods: 1
       Threshold: !Ref DiskThreshold
       ComparisonOperator: GreaterThanThreshold
@@ -548,8 +551,8 @@ Resources:
                   "annotations": { "horizontal": [{ "value": ${CpuThreshold}, "label": "Alarm" }] } } },
               { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
                 "properties": { "title": "Web memory and disk %", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
-                  "metrics": [["CWAgent", "mem_used_percent", "AutoScalingGroupName", "${Asg}"],
-                              ["CWAgent", "disk_used_percent", "AutoScalingGroupName", "${Asg}"]],
+                  "metrics": [[{ "expression": "SELECT MAX(mem_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'", "label": "Memory % (max)", "id": "mem" }],
+                              [{ "expression": "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'", "label": "Disk % (max)", "id": "disk" }]],
                   "annotations": { "horizontal": [{ "value": ${MemoryThreshold}, "label": "Alarm" }] } } },
               { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
                 "properties": { "title": "Servers in service", "region": "${AWS::Region}", "stat": "Average", "period": 60,

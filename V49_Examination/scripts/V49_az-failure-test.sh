@@ -78,6 +78,13 @@ for _ in $(seq 1 60); do
 done
 
 if [[ "$WITH_DB" == "true" ]]; then
+  # The reboot starts asynchronously - wait until it has really begun, then until it is finished
+  for _ in $(seq 1 24); do
+    status="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" --query 'DBInstances[0].DBInstanceStatus' --output text)"
+    [[ "$status" != "available" ]] && break
+    sleep 5
+  done
+  info "Database status during failover: $status"
   aws rds wait db-instance-available --db-instance-identifier "$PROJECT-db"
 fi
 DB_AZ_AFTER="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" \
