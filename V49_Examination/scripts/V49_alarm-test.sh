@@ -26,27 +26,44 @@ echo "CPU stress started for 12 minutes on $(hostname)"
 EOS
 )
 
-# Holds memory at ~88 % used for 12 minutes. Swap is switched off during the test and back on afterwards:
-# with swap the kernel pushes other processes out to disk and memory use levels off around 70 % (seen in
-# testing) - good for production, but then the alarm cannot be triggered. 88 % leaves 12 % free, so
-# nothing is OOM-killed. Pages are rewritten every few seconds so they stay in RAM.
+# Holds memory at ~88 % used for 12 minutes, adaptively: it allocates 16 MB at a time until /proc/meminfo
+# shows 88 % used and tops up if the kernel reclaims anything. It always keeps at least 80 MB available,
+# so nothing is OOM-killed. Runs as its own systemd unit (not inside the SSM agent's control group) and
+# with swap switched off for the duration - with swap the kernel moves other processes out and memory use
+# levels off around 70 % (seen in testing). Progress is logged to /var/log/nordvik-mem-test.log.
 MEMORY_SCRIPT=$(cat <<'EOS'
 cat > /var/tmp/nordvik-mem-test.py <<'PY'
 import time
-info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
-total, available = info["MemTotal"], info["MemAvailable"]
-need = int(total * 0.88) - (total - available)
-block = bytearray(max(need, 0))
-end = time.time() + 720
-value = 0
-while time.time() < end:
-    value = (value + 1) % 256
-    for i in range(0, len(block), 4096):
-        block[i] = value
-    time.sleep(3)
+
+def meminfo():
+    info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
+    return info["MemTotal"], info["MemAvailable"]
+
+TARGET, CHUNK, KEEP_FREE = 0.88, 16 * 1024 * 1024, 80 * 1024 * 1024
+blocks, end, value, last_log = [], time.time() + 720, 0, 0
+with open("/var/log/nordvik-mem-test.log", "a") as log:
+    while time.time() < end:
+        total, available = meminfo()
+        used = (total - available) / total
+        if used < TARGET and available - CHUNK > KEEP_FREE:
+            block = bytearray(CHUNK)
+            for i in range(0, CHUNK, 4096):
+                block[i] = 1
+            blocks.append(block)
+            continue
+        value = (value + 1) % 256
+        for block in blocks:
+            for i in range(0, CHUNK, 4096):
+                block[i] = value
+        if time.time() - last_log > 30:
+            log.write(f"{time.strftime('%H:%M:%S')} used {used:.1%} held {len(blocks) * 16} MB\n")
+            log.flush()
+            last_log = time.time()
+        time.sleep(2)
 PY
-setsid nohup sh -c 'swapoff -a; timeout 740 python3 /var/tmp/nordvik-mem-test.py; swapon -a' >/dev/null 2>&1 &
-echo "Memory stress started for 12 minutes on $(hostname) (swap off during the test)"
+systemctl stop nordvik-memtest 2>/dev/null || true
+systemd-run --unit=nordvik-memtest --collect sh -c 'swapoff -a; timeout 740 python3 /var/tmp/nordvik-mem-test.py; swapon -a'
+echo "Memory stress started for 12 minutes on $(hostname) (own systemd unit, swap off) - progress in /var/log/nordvik-mem-test.log"
 EOS
 )
 
@@ -73,9 +90,24 @@ went_to_alarm() {
     --output text 2>/dev/null
 }
 
+# peak_value <alarm-name> - highest value the stressed server reported since the test started,
+# so a failed alarm shows whether the stress never reached the threshold or the alarm missed it
+peak_value() {
+  local query
+  case "$1" in
+    *cpu-high)    query="SELECT MAX(CPUUtilization) FROM \"AWS/EC2\" WHERE InstanceId = '$INSTANCE'" ;;
+    *memory-high) query="SELECT MAX(mem_used_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE'" ;;
+    *disk-high)   query="SELECT MAX(disk_used_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE' AND path = '/'" ;;
+    *) echo "n/a"; return ;;
+  esac
+  aws cloudwatch get-metric-data --start-time "$TEST_START" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --metric-data-queries "[{\"Id\":\"p\",\"Expression\":\"${query//\"/\\\"}\",\"Period\":60}]" \
+    --query 'max(MetricDataResults[0].Values)' --output text 2>/dev/null | awk '{ printf "%.1f", $1 }'
+}
+
 # wait_for_alarms <name...> - watches all alarms at the same time (max 20 min)
 wait_for_alarms() {
-  local name stamp elapsed reason pending=("$@") still
+  local name stamp elapsed reason peak pending=("$@") still
   local started; started=$(date +%s)
   while (( ${#pending[@]} > 0 )); do
     still=()
@@ -87,8 +119,9 @@ wait_for_alarms() {
         [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | PASS | ALARM at $stamp, about $((elapsed / 60)) min after the stress started |" >> "$RESULT_FILE"
       elif (( elapsed > 1200 )); then
         reason="$(aws cloudwatch describe-alarms --alarm-names "$name" --query 'MetricAlarms[0].StateReason' --output text)"
-        fail "$name did not go to ALARM within 20 minutes - $reason"
-        [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM within 20 min: ${reason//|//} |" >> "$RESULT_FILE"
+        peak="$(peak_value "$name")"
+        fail "$name did not go to ALARM within 20 minutes - highest value on $INSTANCE: ${peak} % - $reason"
+        [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM within 20 min; highest value on the stressed server: ${peak} % |" >> "$RESULT_FILE"
         FAILED=$((FAILED + 1))
       else
         still+=("$name")

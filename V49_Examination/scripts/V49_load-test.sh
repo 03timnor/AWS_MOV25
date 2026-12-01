@@ -46,7 +46,8 @@ worker() {
 }
 
 for _ in $(seq 1 "$CONCURRENCY"); do worker & done
-trap 'kill $(jobs -p) 2>/dev/null; rm -f "$RESULTS"' EXIT
+# '|| true': kill fails when the workers have already finished, which must not change the exit code
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$RESULTS"' EXIT
 
 printf '%-8s %-8s %-10s %-10s %-10s %-8s\n' TIME DESIRED INSERVICE CPU_AVG% REQUESTS ERRORS
 while [[ $(date +%s) -lt $END ]]; do
