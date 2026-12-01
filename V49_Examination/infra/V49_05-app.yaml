@@ -295,6 +295,10 @@ Resources:
       LaunchTemplateData:
         ImageId: !Ref AmiId
         InstanceType: !Ref InstanceType
+        # 1-minute EC2 metrics so target tracking reacts within minutes to the month-end peak
+        # (about 2 USD/month per server; basic 5-minute metrics would delay scale-out by 10-15 minutes)
+        Monitoring:
+          Enabled: true
         IamInstanceProfile:
           Arn:
             Fn::ImportValue: !Sub ${ProjectName}-WebServerInstanceProfileArn

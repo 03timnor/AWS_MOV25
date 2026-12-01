@@ -1,0 +1,82 @@
+# V49 Examination - behaviour tests against the running Nordvik environment:
+# backup, alarms (CPU/memory/disk e-mails), scaling under month-end load and loss of an Availability Zone.
+#
+# These tests CHANGE the environment on purpose (load, stressed servers, terminated servers,
+# optional database failover). Manual only, runs in the protected "production" environment.
+# The report is shown on the run's summary page and saved as an artifact.
+name: V49 resilience tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Which test to run"
+        type: choice
+        required: true
+        default: all
+        options: [all, backup, alarms, load, az-failure]
+      with_db_failover:
+        description: "AZ failure: also force an RDS Multi-AZ failover"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  resilience:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 150
+    env:
+      AWS_REGION: eu-north-1
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          role-session-name: github-v49-resilience-${{ github.run_id }}
+
+      - name: Run tests
+        env:
+          TEST: ${{ github.event.inputs.test }}
+          WITH_DB: ${{ github.event.inputs.with_db_failover }}
+        run: |
+          DB_FLAG=""
+          if [ "$WITH_DB" = "true" ] && [ "$DB_MULTI_AZ" = "true" ]; then DB_FLAG="--with-db-failover"; fi
+          scripts/V49_resilience-test.sh "$TEST" $DB_FLAG
+
+      - name: Show report on the summary page
+        if: always()
+        run: |
+          for report in docs/resilience-*.md docs/verification-*.md; do
+            [ -f "$report" ] && { cat "$report"; echo; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Save reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: v49-resilience-report-${{ github.run_number }}
+          path: |
+            V49_Examination/docs/resilience-*.md
+            V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
+          retention-days: 30
