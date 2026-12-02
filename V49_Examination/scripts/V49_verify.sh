@@ -171,7 +171,7 @@ check "D2 IAM" "Consultant may NOT read backup data" simulate "$PROJECT-consulta
 check "D2 IAM" "Consultant may NOT stop instances" simulate "$PROJECT-consultant-readonly" ec2:StopInstances "*" denied
 check "D2 IAM" "IT operations may manage instances" simulate "$PROJECT-it-ops-admin" ec2:StopInstances "*" allowed
 
-check "D7 Monitoring" "Memory metric from CloudWatch agent" metric_exists CWAgent mem_used_percent
+check "D7 Monitoring" "Memory metric from CloudWatch agent" metric_exists CWAgent mem_available_percent
 check "D7 Monitoring" "Disk metric from CloudWatch agent" metric_exists CWAgent disk_used_percent
 for alarm in web-cpu-high web-memory-high web-disk-high db-cpu-high db-disk-high portal-unavailable backup-stale; do
   check "D7 Monitoring" "Alarm $PROJECT-$alarm exists" alarm_exists "$PROJECT-$alarm"

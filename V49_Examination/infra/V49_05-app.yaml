@@ -544,7 +544,7 @@ Resources:
                   "append_dimensions": { "AutoScalingGroupName": "${!aws:AutoScalingGroupName}", "InstanceId": "${!aws:InstanceId}" },
                   "aggregation_dimensions": [["AutoScalingGroupName"]],
                   "metrics_collected": {
-                    "mem": { "measurement": ["mem_used_percent"] },
+                    "mem": { "measurement": ["mem_used_percent", "mem_available_percent"] },
                     "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true,
                               "ignore_file_system_types": ["nfs4", "tmpfs", "devtmpfs", "sysfs", "overlay"] }
                   }
