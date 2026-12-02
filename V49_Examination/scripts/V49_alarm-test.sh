@@ -37,14 +37,22 @@ import time
 
 def meminfo():
     info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
-    return info["MemTotal"], info["MemAvailable"]
+    return info
+
+def usage():
+    info = meminfo()
+    total = info["MemTotal"]
+    by_available = (total - info["MemAvailable"]) / total
+    # The CloudWatch agent (gopsutil) counts used = total - free - buffers - cached
+    by_agent = (total - info["MemFree"] - info["Buffers"] - info["Cached"] - info.get("SReclaimable", 0)) / total
+    return total, info["MemAvailable"], by_available, by_agent
 
 TARGET, CHUNK, KEEP_FREE = 0.88, 16 * 1024 * 1024, 80 * 1024 * 1024
 blocks, end, value, last_log = [], time.time() + 720, 0, 0
 with open("/var/log/nordvik-mem-test.log", "a") as log:
     while time.time() < end:
-        total, available = meminfo()
-        used = (total - available) / total
+        total, available, used_avail, used_agent = usage()
+        used = max(used_avail, used_agent)
         if used < TARGET and available - CHUNK > KEEP_FREE:
             block = bytearray(CHUNK)
             for i in range(0, CHUNK, 4096):
@@ -56,7 +64,8 @@ with open("/var/log/nordvik-mem-test.log", "a") as log:
             for i in range(0, CHUNK, 4096):
                 block[i] = value
         if time.time() - last_log > 30:
-            log.write(f"{time.strftime('%H:%M:%S')} used {used:.1%} held {len(blocks) * 16} MB\n")
+            log.write(f"{time.strftime('%H:%M:%S')} used(available) {used_avail:.1%} used(agent) {used_agent:.1%} "
+                      f"available {available // 1048576} MB held {len(blocks) * 16} MB\n")
             log.flush()
             last_log = time.time()
         time.sleep(2)
@@ -159,6 +168,13 @@ ok "Test started - alarms normally fire within 5-10 minutes"
 if [[ "$WAIT" == "true" ]]; then
   FAILED=0
   wait_for_alarms "${ALARMS[@]}"
+  if [[ "$TEST" == "memory" || "$TEST" == "all" ]]; then
+    info "Memory test log from $INSTANCE:"
+    MEMLOG="$(run_on_instance "$INSTANCE" "tail -n 4 /var/log/nordvik-mem-test.log; grep -E 'MemTotal|MemAvailable|^Cached|SwapTotal' /proc/meminfo" || true)"
+    echo "$MEMLOG"
+    LAST="$(grep 'used(available)' <<<"$MEMLOG" | tail -1 | tr -s ' \t' ' ')"
+    [[ -n "${RESULT_FILE:-}" && -n "$LAST" ]] && echo "| Alarm | memory stress on the server (own measurement) | INFO | ${LAST} |" >> "$RESULT_FILE"
+  fi
   exit "$FAILED"
 fi
 info "Watch with: $0 status"
