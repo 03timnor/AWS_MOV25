@@ -105,14 +105,17 @@ peak_value() {
   local query
   case "$1" in
     *cpu-high)    query="SELECT MAX(CPUUtilization) FROM \"AWS/EC2\" WHERE InstanceId = '$INSTANCE'" ;;
-    *memory-high) query="SELECT MAX(mem_used_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE'" ;;
+    *memory-high) query="SELECT MIN(mem_available_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE'" ;;
     *disk-high)   query="SELECT MAX(disk_used_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE' AND path = '/'" ;;
     *) echo "n/a"; return ;;
   esac
   aws cloudwatch get-metric-data --start-time "$TEST_START" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
     --metric-data-queries "[{\"Id\":\"p\",\"Expression\":\"${query//\"/\\\"}\",\"Period\":60}]" \
-    --query 'max(MetricDataResults[0].Values)' --output text 2>/dev/null | awk '{ printf "%.1f", $1 }'
+    --query "$( [[ "$1" == *memory-high ]] && echo 'min' || echo 'max' )(MetricDataResults[0].Values)" \
+    --output text 2>/dev/null | awk '{ printf "%.1f", $1 }'
 }
+
+peak_label() { if [[ "$1" == *memory-high ]]; then echo "lowest memory available"; else echo "highest value"; fi; }
 
 # wait_for_alarms <name...> - watches all alarms at the same time (max 20 min)
 wait_for_alarms() {
@@ -129,7 +132,7 @@ wait_for_alarms() {
       elif (( elapsed > 1200 )); then
         reason="$(aws cloudwatch describe-alarms --alarm-names "$name" --query 'MetricAlarms[0].StateReason' --output text)"
         peak="$(peak_value "$name")"
-        warn "$name did not go to ALARM from the stress within 20 minutes - highest value on $INSTANCE: ${peak} % - $reason"
+        warn "$name did not go to ALARM from the stress within 20 minutes - $(peak_label "$name") on $INSTANCE: ${peak} % - $reason"
         NOT_FIRED+=("$name|$peak")
       else
         still+=("$name")
@@ -159,6 +162,22 @@ esac
 
 INSTANCE="$(web_instance_ids | awk '{print $1}')"
 [[ -n "$INSTANCE" && "$INSTANCE" != "None" ]] || die "No web server in service"
+
+# Clean start: an earlier run may still be stressing a server and keeping its alarm in ALARM. Then no new
+# OK -> ALARM change can happen and the test would wrongly report the alarm as not firing.
+CLEANUP='pkill -x yes || true; pkill -f nordvik-alarm-test.fill || true; systemctl stop nordvik-memtest 2>/dev/null || true; swapon -a 2>/dev/null || true; rm -f /var/tmp/nordvik-alarm-test.fill; echo cleaned'
+for id in $(web_instance_ids); do
+  run_on_instance "$id" "$CLEANUP" >/dev/null 2>&1 || warn "Could not clean up $id"
+done
+info "Waiting until ${ALARMS[*]} are OK before stressing (max 10 min)"
+NOT_OK=0
+for _ in $(seq 1 20); do
+  NOT_OK=0
+  for alarm in "${ALARMS[@]}"; do [[ "$(alarm_state "$alarm")" == "OK" ]] || NOT_OK=$((NOT_OK + 1)); done
+  if [[ "$NOT_OK" -eq 0 ]]; then break; fi
+  sleep 30
+done
+if [[ "$NOT_OK" -eq 0 ]]; then ok "All alarms are OK - starting from a clean state"; else warn "$NOT_OK alarm(s) still not OK - results may be unreliable"; fi
 TEST_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 info "Running $TEST test on $INSTANCE via Systems Manager Run Command"
 run_on_instance "$INSTANCE" "$SCRIPT"
@@ -173,13 +192,13 @@ verify_notification_chain() {
   since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   info "Verifying the notification chain of $name with set-alarm-state"
   aws cloudwatch set-alarm-state --alarm-name "$name" --state-value ALARM \
-    --state-reason "Nordvik resilience test: notification chain check (stress peaked at ${peak} %)"
+    --state-reason "Nordvik resilience test: notification chain check ($(peak_label "$name") ${peak} %)"
   for _ in $(seq 1 12); do
     stamp="$(went_to_alarm "$name" "$since")"
     if [[ -n "$stamp" && "$stamp" != "None" ]]; then
       ok "$name went to ALARM at $stamp via set-alarm-state - e-mail sent to the operations topic"
       [[ -n "${RESULT_FILE:-}" ]] && {
-        echo "| Alarm | $name - metric under stress | INFO | stress peaked at ${peak} % (threshold 80 %) - the synthetic load could not hold memory above the threshold on this server |" >> "$RESULT_FILE"
+        echo "| Alarm | $name - metric under stress | INFO | $(peak_label "$name") during the stress: ${peak} % - the alarm did not fire from the synthetic load |" >> "$RESULT_FILE"
         echo "| Alarm | $name - notification chain (set-alarm-state) | PASS | ALARM at $stamp, actions ran (e-mail to the operations topic) |" >> "$RESULT_FILE"
       }
       return 0
@@ -187,7 +206,7 @@ verify_notification_chain() {
     sleep 10
   done
   fail "$name: set-alarm-state did not reach ALARM"
-  [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM from the stress (peak ${peak} %) and set-alarm-state did not work |" >> "$RESULT_FILE"
+  [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM from the stress ($(peak_label "$name") ${peak} %) and set-alarm-state did not work |" >> "$RESULT_FILE"
   return 1
 }
 
@@ -202,7 +221,8 @@ if [[ "$WAIT" == "true" ]]; then
     info "Memory test log from $INSTANCE:"
     MEMLOG="$(run_on_instance "$INSTANCE" "tail -n 4 /var/log/nordvik-mem-test.log; grep -E 'MemTotal|MemAvailable|^Cached|SwapTotal' /proc/meminfo" || true)"
     echo "$MEMLOG"
-    LAST="$(grep 'used(available)' <<<"$MEMLOG" | tail -1 | tr -s ' \t' ' ')"
+    # '|| true': a missing log is information only and must never fail the test under set -e/pipefail
+    LAST="$(grep 'used(available)' <<<"$MEMLOG" | tail -1 | tr -s ' \t' ' ' || true)"
     [[ -n "${RESULT_FILE:-}" && -n "$LAST" ]] && echo "| Alarm | memory stress on the server (own measurement) | INFO | ${LAST} |" >> "$RESULT_FILE"
   fi
   exit "$FAILED"
