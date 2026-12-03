@@ -6102,3 +6102,19 @@ requests  1
 2026-11-30T13:36  V49 validate  (push)  new workflows added
 2026-11-30T13:21  V49 validate  (push)  script and template fixes
 ```
+
+### *__OBS! Miljön byggd och testad igen efter ändringarna:__*
+
+Under verifieringen gjordes tre små ändringar, som alla gäller övervakningen:
+
+- Dashboardens widget för minne och disk delades upp i två, eftersom en graf bara kan innehålla en Metrics Insights-fråga (`V49_06-monitoring.yaml`).
+- Gränsen för larmet `nordvik-db-memory-high` sänktes från 200 MiB till 64 MiB, eftersom den gamla gränsen låg över databasens normala nivå (cirka 170 MB ledigt minne på en db.t4g.micro). Larmet stod därför i ALARM från start (`V49_06-monitoring.yaml`).
+- `V49_deploy.sh` skickar nu gränsen uttryckligen till stacken, eftersom `aws cloudformation deploy` behåller en befintlig stacks tidigare parametervärden. En ändrad standardparameter i mallen når annars aldrig fram.
+
+För att visa att ändringarna inte påverkar något annat revs miljön och byggdes upp igen från grunden med den slutliga koden. Lastbalanseraren fick därför en ny adress. Därefter kördes hela verifieringen och hela resilienstestet (backup, larm, månadsskiftestopp, stresstest, självläkning, AZ-bortfall och databas-failover), och alla tester gick igenom.
+
+![alt text](pictures/after_changes_2.png)
+
+![alt text](pictures/after_changes_1.png)
+
+![alt text](pictures/after_changes_3.png)
