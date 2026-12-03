@@ -31,8 +31,13 @@ Parameters:
     Description: 4 GiB free = 80 percent used of the initial 20 GiB.
   DbFreeMemoryThresholdBytes:
     Type: Number
-    Default: 214748364
-    Description: About 20 percent of 1 GiB (db.t4g.micro) - i.e. memory above 80 percent used.
+    Default: 67108864
+    Description: >-
+      64 MiB freeable memory. MariaDB on RDS reserves about 3/4 of the instance memory for the
+      InnoDB buffer pool, so a healthy db.t4g.micro (1 GiB) idles at about 170 MB freeable.
+      The first version used 200 MiB (20 percent), which is above that baseline and kept the
+      alarm in ALARM from the moment the database was created. 64 MiB only fires when the
+      database is genuinely short of memory.
   HealthCheckRate:
     Type: String
     Default: rate(5 minutes)
@@ -155,7 +160,7 @@ Resources:
     Type: AWS::CloudWatch::Alarm
     Properties:
       AlarmName: !Sub ${ProjectName}-db-memory-high
-      AlarmDescription: Database freeable memory is low (more than about 80 percent used)
+      AlarmDescription: Database freeable memory below 64 MiB - the database is short of memory
       Namespace: AWS/RDS
       MetricName: FreeableMemory
       Dimensions:
@@ -544,6 +549,8 @@ Resources:
 
   # ===========================================================================
   # Dashboard - one place for IT operations and the consultant
+  # A graph widget can only hold one Metrics Insights (SELECT) query, so memory
+  # and disk have one widget each.
   # ===========================================================================
   Dashboard:
     Type: AWS::CloudWatch::Dashboard
@@ -559,11 +566,16 @@ Resources:
                 "properties": { "title": "Web CPU % (max per group)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
                   "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${Asg}"]],
                   "annotations": { "horizontal": [{ "value": ${CpuThreshold}, "label": "Alarm" }] } } },
-              { "type": "metric", "x": 8, "y": 1, "width": 8, "height": 6,
-                "properties": { "title": "Web memory available % (lowest) and disk used % (highest)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
-                  "metrics": [[{ "expression": "SELECT MIN(mem_available_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'", "label": "Memory available % (lowest)", "id": "mem" }],
-                              [{ "expression": "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'", "label": "Disk % (max)", "id": "disk" }]],
-                  "annotations": { "horizontal": [{ "value": ${MemoryAvailableThreshold}, "label": "Memory alarm (below)" }, { "value": ${DiskThreshold}, "label": "Disk alarm (above)" }] } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 4, "height": 6,
+                "properties": { "title": "Web memory available % (lowest)", "region": "${AWS::Region}", "stat": "Minimum", "period": 300,
+                  "metrics": [[{ "expression": "SELECT MIN(mem_available_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'", "label": "Memory available %", "id": "mem" }]],
+                  "yAxis": { "left": { "min": 0, "max": 100 } },
+                  "annotations": { "horizontal": [{ "value": ${MemoryAvailableThreshold}, "label": "Alarm (below)" }] } } },
+              { "type": "metric", "x": 12, "y": 1, "width": 4, "height": 6,
+                "properties": { "title": "Web disk used % (highest)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
+                  "metrics": [[{ "expression": "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'", "label": "Disk used %", "id": "disk" }]],
+                  "yAxis": { "left": { "min": 0, "max": 100 } },
+                  "annotations": { "horizontal": [{ "value": ${DiskThreshold}, "label": "Alarm (above)" }] } } },
               { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
                 "properties": { "title": "Servers in service", "region": "${AWS::Region}", "stat": "Average", "period": 60,
                   "metrics": [["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${Asg}"],
