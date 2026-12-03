@@ -1,5 +1,6 @@
 # V49 Examination - behaviour tests against the running Nordvik environment:
-# backup, alarms (CPU/memory/disk e-mails), scaling under month-end load and loss of an Availability Zone.
+# backup, alarms (CPU/memory/disk e-mails), scaling under month-end load, self-healing (crashed service,
+# failing server replaced) and loss of an Availability Zone.
 #
 # These tests CHANGE the environment on purpose (load, stressed servers, terminated servers,
 # optional database failover). Manual only, runs in the protected "production" environment.
@@ -14,7 +15,7 @@ on:
         type: choice
         required: true
         default: all
-        options: [all, backup, alarms, load, az-failure]
+        options: [all, backup, alarms, load, self-healing, az-failure]
       with_db_failover:
         description: "AZ failure: also force an RDS Multi-AZ failover"
         type: boolean

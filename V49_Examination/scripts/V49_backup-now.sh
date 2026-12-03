@@ -10,7 +10,7 @@ set -euo pipefail
 source "$(dirname "$0")/V49_lib.sh"
 require_cli
 
-INSTANCE="$(web_instance_ids | awk '{print $1}')"
+INSTANCE="$(healthy_instance_ids | awk '{print $1}')"
 BUCKET="$(stack_output data BackupBucketName)"
 
 info "Running backup on $INSTANCE"

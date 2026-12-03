@@ -106,6 +106,16 @@ web_instance_ids() {
     --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text
 }
 
+# Web servers that are healthy behind the load balancer. Auto Scaling reports a server as InService as soon
+# as it starts, before the bootstrap has finished; a healthy target has finished it (EFS mounted, WordPress up).
+# Tests that run commands on a server use this, so they never pick a half-built one.
+healthy_instance_ids() {
+  local tg
+  tg="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  aws elbv2 describe-target-health --target-group-arn "$tg" \
+    --query "TargetHealthDescriptions[?TargetHealth.State=='healthy'].Target.Id" --output text
+}
+
 # run_on_instance <instance-id> <shell script> - runs via SSM Run Command and prints the output.
 # The script is base64-encoded so quotes, pipes and $ survive the trip unchanged.
 run_on_instance() {

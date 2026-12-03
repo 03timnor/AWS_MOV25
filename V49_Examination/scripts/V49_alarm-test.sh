@@ -160,7 +160,7 @@ $DISK_SCRIPT"
   *) die "Usage: $0 cpu|memory|disk|all|status [--wait]" ;;
 esac
 
-INSTANCE="$(web_instance_ids | awk '{print $1}')"
+INSTANCE="$(healthy_instance_ids | awk '{print $1}')"
 [[ -n "$INSTANCE" && "$INSTANCE" != "None" ]] || die "No web server in service"
 
 # Clean start: an earlier run may still be stressing a server and keeping its alarm in ALARM. Then no new

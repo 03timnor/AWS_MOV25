@@ -132,7 +132,7 @@ budget_exists() {
     --budget-name "$PROJECT-monthly-budget" --query 'Budget.BudgetLimit.Amount' --output text)"
   echo "limit $amount USD"; [[ -n "$amount" ]]
 }
-on_instance() { local id; id="$(web_instance_ids | awk '{print $1}')"; run_on_instance "$id" "$1"; }
+on_instance() { local id; id="$(healthy_instance_ids | awk '{print $1}')"; [[ -n "$id" ]] || { echo "no healthy server"; return 1; }; run_on_instance "$id" "$1"; }
 
 # ---------------------------------------------------------------------------- checks
 PORTAL_URL="$(stack_output app PortalUrl)"
