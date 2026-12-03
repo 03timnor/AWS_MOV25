@@ -1,6 +1,6 @@
 # Verification report - Nordvik tenant portal
 
-Run: 2026-12-02 12:03 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run by: GitHub Actions
+Run: 2026-12-03 12:02 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run by: GitHub Actions
 
 | Part | Check | Result | Details |
 |---|---|---|---|
@@ -10,7 +10,7 @@ Run: 2026-12-02 12:03 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run
 | D1 Compute | Health endpoint answers | PASS | HTTP 200 |
 | D1 Compute | IMDSv2 required on web servers | PASS | HttpTokens: required required |
 | D3 Network | wp-config.php is never served | PASS | HTTP 404 |
-| D3 Network | wp-admin reachable from your IP (20.221.60.200/32) only if inside ADMIN_CIDR | PASS | HTTP 403 |
+| D3 Network | wp-admin reachable from your IP (57.154.6.6/32) only if inside ADMIN_CIDR | PASS | HTTP 403 |
 | D3 Network | Web servers have no public IP | PASS | public IPs: none |
 | D3 Network | No SSH and no open ingress behind the ALB | PASS | no port 22 and no 0.0.0.0/0 ingress behind the ALB |
 | D3 Network | Data tier has no route to the internet | PASS | default routes in data tier: 0 |
@@ -28,8 +28,8 @@ Run: 2026-12-02 12:03 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run
 | D2 IAM | Consultant may NOT read backup data | PASS | nordvik-consultant-readonly s3:GetObject -> explicitDeny |
 | D2 IAM | Consultant may NOT stop instances | PASS | nordvik-consultant-readonly ec2:StopInstances -> implicitDeny |
 | D2 IAM | IT operations may manage instances | PASS | nordvik-it-ops-admin ec2:StopInstances -> allowed |
-| D7 Monitoring | Memory metric from CloudWatch agent | PASS | CWAgent/mem_used_percent series: 27 |
-| D7 Monitoring | Disk metric from CloudWatch agent | PASS | CWAgent/disk_used_percent series: 27 |
+| D7 Monitoring | Memory metric from CloudWatch agent | PASS | CWAgent/mem_available_percent series: 25 |
+| D7 Monitoring | Disk metric from CloudWatch agent | PASS | CWAgent/disk_used_percent series: 61 |
 | D7 Monitoring | Alarm nordvik-web-cpu-high exists | PASS | state OK |
 | D7 Monitoring | Alarm nordvik-web-memory-high exists | PASS | state OK |
 | D7 Monitoring | Alarm nordvik-web-disk-high exists | PASS | state OK |
@@ -39,5 +39,14 @@ Run: 2026-12-02 12:03 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run
 | D7 Monitoring | Alarm nordvik-backup-stale exists | PASS | state ALARM |
 | D7 Monitoring | Alert e-mail subscription confirmed | PASS | unconfirmed subscriptions: 0 |
 | Cost | Monthly budget with alerts | PASS | limit 120.0 USD |
+| D2 IAM | No access keys on the server (instance role in use) | PASS | arn:aws:sts::************:assumed-role/nordvik-web-role/i-08627fbc6a5057247
+	 |
+| D4 Storage | EFS mounted on the server | PASS | /mnt/efs is a mountpoint
+127.0.0.1:/     8.0E     0  8.0E   0% /mnt/efs
+	 |
+| D2 IAM | Server can write to the backup bucket | PASS | write-ok
+	 |
+| D2 IAM | Server can NOT delete from the backup bucket | PASS | delete-denied
+	 |
 
-**Summary:** 35 passed, 0 failed.
+**Summary:** 39 passed, 0 failed.

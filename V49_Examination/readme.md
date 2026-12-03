@@ -5587,9 +5587,9 @@ Run: 2026-12-03 13:44 UTC  |  Region: eu-north-1  |  Test: all --with-db-failove
 **Summary:** all tests passed.
 ```
 
-### *__Verifieringsrapport (miljön före ombyggnaden från grunden, 2026-12-02):__*
+### *__Verifiering efter ombyggnad från grunden (GitHub Actions, 2026-12-03 12:02 UTC):__*
 
-*Fil: `docs/evidence/verification-2026-12-02.md`* - Konfigurationskontrollerna från `V49_verify.sh`.
+*Fil: `docs/evidence/verification-2026-12-03-1202.md`* - Alla konfigurationskontroller från `V49_verify.sh` (39 st), inklusive kontrollerna på en webbserver, körda direkt efter att miljön rivits och byggts upp igen från koden. Tider i UTC.
 
 ```text
 # Verification report - Nordvik tenant portal
