@@ -1,0 +1,27 @@
+2026-12-02T15:48:19.864000+00:00	Multi-AZ instance failover started. 
+2026-12-02T15:48:31.726000+00:00	DB instance restarted
+2026-12-02T15:49:04.549000+00:00	The user requested a failover of the DB instance.
+2026-12-02T15:49:04.549000+00:00	Multi-AZ instance failover completed
+2026-12-02T18:32:46.146000+00:00	Multi-AZ instance failover started. 
+2026-12-02T18:32:58.229000+00:00	DB instance restarted
+2026-12-02T18:33:31.054000+00:00	The user requested a failover of the DB instance.
+2026-12-02T18:33:31.054000+00:00	Multi-AZ instance failover completed
+2026-12-02T19:15:17.613000+00:00	DB instance shutdown
+2026-12-02T19:22:16.594000+00:00	DB instance deleted
+2026-12-03T11:32:54.308000+00:00	DB instance restarted
+2026-12-03T11:34:18.351000+00:00	DB instance created
+2026-12-03T11:34:22.979000+00:00	DB instance shutdown
+2026-12-03T11:34:33.857000+00:00	DB instance restarted
+2026-12-03T11:35:13.746000+00:00	CloudWatch Logs Export enabled for logs [error, slowquery]
+2026-12-03T11:36:14.771000+00:00	Applying modification to convert to a Multi-AZ DB Instance
+2026-12-03T11:42:56.813000+00:00	Finished applying modification to convert to a Multi-AZ DB Instance
+2026-12-03T11:44:09.771000+00:00	Backing up DB instance
+2026-12-03T11:46:42.219000+00:00	Finished DB Instance backup
+2026-12-03T13:11:07.703000+00:00	Multi-AZ instance failover started. 
+2026-12-03T13:11:20.311000+00:00	DB instance restarted
+2026-12-03T13:11:51.605000+00:00	Multi-AZ instance failover completed
+2026-12-03T13:11:51.606000+00:00	The user requested a failover of the DB instance.
+2026-12-03T14:25:47.244000+00:00	Multi-AZ instance failover started. 
+2026-12-03T14:26:00.425000+00:00	DB instance restarted
+2026-12-03T14:26:22.146000+00:00	Multi-AZ instance failover completed
+2026-12-03T14:26:22.146000+00:00	The user requested a failover of the DB instance.
