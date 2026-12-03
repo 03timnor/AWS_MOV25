@@ -1,0 +1,6101 @@
+# Examination - Nordvik Fastigheter AB, hyresgästportal i AWS
+
+Repository: https://github.com/03timnor/AWS_MOV25
+
+*Tim Noreliusson Lingestedt, 2026-12-03*
+
+Examinationen går ut på att bygga en driftsäker och kostnadseffektiv hyresgästportal (WordPress) för Nordvik Fastigheter AB i AWS. Portalen ska klara normal last och toppen vid månadsskiftet, tåla bortfall av en server eller en hel tillgänglighetszon, säkerhetskopieras i 30 dagar utanför servrarna, larma driften vid hög CPU, minne och disk, hålla sig inom 120 USD/månad och lagra all data i Sverige.
+
+För att uppnå Väl Godkänt nivå ska miljön byggas huvudsakligen som kod (*IaC*, parametriserad och återskapbar), med en genomtänkt IAM-design med flera roller, skydd i flera lager (*defense in depth*) och automation.
+
+## *__1. Skapa infrastrukturen / miljön med CloudFormation-mallar, script och workflows (Kod)__*
+
+### *__V49_00-foundation.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 00 (foundation):
+  operations alert topic and an optional CloudTrail audit trail.
+  (The cost budget is in V49_08-budget.yaml, deployed to us-east-1 where AWS Budgets is available in CloudFormation.)
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Company prefix used in all resource names (company-purpose pattern).
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Operations e-mail that receives alarms (own address during the lab).
+  BucketSuffix:
+    Type: String
+    Default: 03timnor-01
+    AllowedPattern: "^[a-z0-9-]{3,30}$"
+    Description: Username + sequence number that makes S3 bucket names globally unique.
+  EnableCloudTrail:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Create a CloudTrail trail (the first management-event trail per region is free).
+
+Conditions:
+  CreateTrail: !Equals [!Ref EnableCloudTrail, "true"]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Alerting - every alarm in every stack publishes to this topic
+  # ---------------------------------------------------------------------------
+  OpsAlertTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${ProjectName}-ops-alerts
+      DisplayName: Nordvik operations alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  OpsAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref OpsAlertTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudWatchAndEventBridge
+            Effect: Allow
+            Principal:
+              Service: [cloudwatch.amazonaws.com, events.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref OpsAlertTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: sns:Publish
+            Resource: !Ref OpsAlertTopic
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ---------------------------------------------------------------------------
+  # Audit trail - who did what in the account (read by IT operations and consultant)
+  # ---------------------------------------------------------------------------
+  TrailBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateTrail
+    DeletionPolicy: Retain          # emptied and removed by scripts/V49_destroy.sh after the trail is gone
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub ${ProjectName}-cloudtrail-${BucketSuffix}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-audit-logs
+            Status: Enabled
+            ExpirationInDays: 90
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  TrailBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateTrail
+    Properties:
+      Bucket: !Ref TrailBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudTrailAclCheck
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:GetBucketAcl
+            Resource: !GetAtt TrailBucket.Arn
+            Condition:
+              StringEquals:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail
+          - Sid: CloudTrailWrite
+            Effect: Allow
+            Principal: { Service: cloudtrail.amazonaws.com }
+            Action: s3:PutObject
+            Resource: !Sub ${TrailBucket.Arn}/AWSLogs/${AWS::AccountId}/*
+            Condition:
+              StringEquals:
+                s3:x-amz-acl: bucket-owner-full-control
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudtrail:${AWS::Region}:${AWS::AccountId}:trail/${ProjectName}-trail
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt TrailBucket.Arn
+              - !Sub ${TrailBucket.Arn}/*
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  Trail:
+    Type: AWS::CloudTrail::Trail
+    Condition: CreateTrail
+    DependsOn: TrailBucketPolicy
+    Properties:
+      TrailName: !Sub ${ProjectName}-trail
+      S3BucketName: !Ref TrailBucket
+      IsLogging: true
+      IsMultiRegionTrail: true
+      IncludeGlobalServiceEvents: true
+      EnableLogFileValidation: true
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+Outputs:
+  OpsAlertTopicArn:
+    Value: !Ref OpsAlertTopic
+    Export: { Name: !Sub "${ProjectName}-OpsAlertTopicArn" }
+  TrailBucketName:
+    Condition: CreateTrail
+    Value: !Ref TrailBucket
+    Export: { Name: !Sub "${ProjectName}-TrailBucketName" }
+```
+
+### *__V49_01-network.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 01 (network):
+  VPC across two Availability Zones with public, private application and private data tiers,
+  network ACLs per tier, low-cost NAT (instance or gateway), S3 gateway endpoint and VPC flow logs.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  VpcCidr:
+    Type: String
+    Default: 10.0.0.0/16
+  PublicSubnetACidr:
+    Type: String
+    Default: 10.0.0.0/24
+  PublicSubnetBCidr:
+    Type: String
+    Default: 10.0.1.0/24
+  AppSubnetACidr:
+    Type: String
+    Default: 10.0.10.0/24
+  AppSubnetBCidr:
+    Type: String
+    Default: 10.0.11.0/24
+  DataSubnetACidr:
+    Type: String
+    Default: 10.0.20.0/24
+  DataSubnetBCidr:
+    Type: String
+    Default: 10.0.21.0/24
+  NatType:
+    Type: String
+    Default: Instance
+    AllowedValues: [Instance, Gateway]
+    Description: >-
+      Instance = small NAT instance (about 3 USD/month, keeps the budget).
+      Gateway = managed NAT Gateway (about 35 USD/month + data, higher availability for outbound traffic).
+  NatInstanceType:
+    Type: String
+    Default: t4g.micro
+    Description: >-
+      Graviton (arm64) type for the NAT instance. t4g.micro is Free Tier eligible, which is
+      required on AWS Free plan accounts (t4g.nano is cheaper but not allowed there).
+  NatAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+    Description: Amazon Linux 2023 arm64 AMI for the NAT instance (resolved at every deploy).
+  FlowLogTrafficType:
+    Type: String
+    Default: REJECT
+    AllowedValues: [REJECT, ALL, NONE]
+    Description: REJECT keeps log volume (and cost) low and still shows blocked attempts. NONE disables flow logs.
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Conditions:
+  UseNatInstance: !Equals [!Ref NatType, Instance]
+  UseNatGateway: !Equals [!Ref NatType, Gateway]
+  EnableFlowLogs: !Not [!Equals [!Ref FlowLogTrafficType, NONE]]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # VPC and Internet Gateway
+  # ---------------------------------------------------------------------------
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-vpc" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-igw" }
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # ---------------------------------------------------------------------------
+  # Subnets - three tiers in two Availability Zones
+  # ---------------------------------------------------------------------------
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-a" }
+        - { Key: Tier, Value: public }
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-b" }
+        - { Key: Tier, Value: public }
+
+  AppSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref AppSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-app-a" }
+        - { Key: Tier, Value: app }
+
+  AppSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref AppSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-app-b" }
+        - { Key: Tier, Value: app }
+
+  DataSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref DataSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-data-a" }
+        - { Key: Tier, Value: data }
+
+  DataSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref DataSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-data-b" }
+        - { Key: Tier, Value: data }
+
+  # ---------------------------------------------------------------------------
+  # Route tables
+  #   public -> Internet Gateway
+  #   app    -> NAT (outbound only: patches, WordPress, AWS APIs) + S3 gateway endpoint
+  #   data   -> local VPC only, no route to the internet at all
+  # ---------------------------------------------------------------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-rt" }
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  AppRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-app-rt" }
+
+  AppDefaultRouteViaNatInstance:
+    Type: AWS::EC2::Route
+    Condition: UseNatInstance
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      InstanceId: !Ref NatInstance
+
+  AppDefaultRouteViaNatGateway:
+    Type: AWS::EC2::Route
+    Condition: UseNatGateway
+    Properties:
+      RouteTableId: !Ref AppRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  AppSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetA
+      RouteTableId: !Ref AppRouteTable
+
+  AppSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetB
+      RouteTableId: !Ref AppRouteTable
+
+  DataRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-data-rt" }
+
+  DataSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetA
+      RouteTableId: !Ref DataRouteTable
+
+  DataSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetB
+      RouteTableId: !Ref DataRouteTable
+
+  # Free gateway endpoint: backups and Amazon Linux package repositories reach S3 without NAT
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRouteTable]
+
+  # ---------------------------------------------------------------------------
+  # Network ACLs - stateless second layer behind the security groups
+  # ---------------------------------------------------------------------------
+  PublicNetworkAcl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-public-nacl" }
+
+  PublicNaclInHttp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNetworkAcl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 80, To: 80 }
+
+  PublicNaclInHttps:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNetworkAcl
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 443, To: 443 }
+
+  PublicNaclInEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNetworkAcl
+      RuleNumber: 120
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 1024, To: 65535 }
+
+  PublicNaclInEphemeralUdp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNetworkAcl
+      RuleNumber: 130
+      Protocol: 17
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 1024, To: 65535 }
+
+  PublicNaclOutAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref PublicNetworkAcl
+      RuleNumber: 100
+      Protocol: -1
+      Egress: true
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+
+  PublicSubnetANaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      NetworkAclId: !Ref PublicNetworkAcl
+
+  PublicSubnetBNaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      NetworkAclId: !Ref PublicNetworkAcl
+
+  AppNetworkAcl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-app-nacl" }
+
+  # HTTP from the load balancer (public subnets) only
+  AppNaclInHttpFromPublicA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AppNetworkAcl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref PublicSubnetACidr
+      PortRange: { From: 80, To: 80 }
+
+  AppNaclInHttpFromPublicB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AppNetworkAcl
+      RuleNumber: 101
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref PublicSubnetBCidr
+      PortRange: { From: 80, To: 80 }
+
+  # Return traffic (NAT, database, EFS, AWS APIs)
+  AppNaclInEphemeral:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AppNetworkAcl
+      RuleNumber: 120
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 1024, To: 65535 }
+
+  AppNaclInEphemeralUdp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AppNetworkAcl
+      RuleNumber: 130
+      Protocol: 17
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+      PortRange: { From: 1024, To: 65535 }
+
+  AppNaclOutAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref AppNetworkAcl
+      RuleNumber: 100
+      Protocol: -1
+      Egress: true
+      RuleAction: allow
+      CidrBlock: 0.0.0.0/0
+
+  AppSubnetANaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetA
+      NetworkAclId: !Ref AppNetworkAcl
+
+  AppSubnetBNaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref AppSubnetB
+      NetworkAclId: !Ref AppNetworkAcl
+
+  # Data tier: only MariaDB (3306) and NFS (2049) from the app subnets, nothing else
+  DataNetworkAcl:
+    Type: AWS::EC2::NetworkAcl
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-data-nacl" }
+
+  DataNaclInDbFromAppA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 100
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetACidr
+      PortRange: { From: 3306, To: 3306 }
+
+  DataNaclInDbFromAppB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 101
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetBCidr
+      PortRange: { From: 3306, To: 3306 }
+
+  DataNaclInNfsFromAppA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 110
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetACidr
+      PortRange: { From: 2049, To: 2049 }
+
+  DataNaclInNfsFromAppB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 111
+      Protocol: 6
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetBCidr
+      PortRange: { From: 2049, To: 2049 }
+
+  DataNaclOutToAppA:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 100
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetACidr
+      PortRange: { From: 1024, To: 65535 }
+
+  DataNaclOutToAppB:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties:
+      NetworkAclId: !Ref DataNetworkAcl
+      RuleNumber: 101
+      Protocol: 6
+      Egress: true
+      RuleAction: allow
+      CidrBlock: !Ref AppSubnetBCidr
+      PortRange: { From: 1024, To: 65535 }
+
+  DataSubnetANaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetA
+      NetworkAclId: !Ref DataNetworkAcl
+
+  DataSubnetBNaclAssociation:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties:
+      SubnetId: !Ref DataSubnetB
+      NetworkAclId: !Ref DataNetworkAcl
+
+  # ---------------------------------------------------------------------------
+  # Outbound internet for the private app tier
+  # ---------------------------------------------------------------------------
+  NatSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: UseNatInstance
+    Properties:
+      GroupName: !Sub ${ProjectName}-nat-sg
+      GroupDescription: NAT instance - HTTP/HTTPS from the private app subnets only
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AppSubnetACidr, Description: HTTP from app-a }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: !Ref AppSubnetBCidr, Description: HTTP from app-b }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AppSubnetACidr, Description: HTTPS from app-a }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: !Ref AppSubnetBCidr, Description: HTTPS from app-b }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP to internet }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to internet }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-nat-sg" }
+
+  NatInstanceRole:
+    Type: AWS::IAM::Role
+    Condition: UseNatInstance
+    Properties:
+      RoleName: !Sub ${ProjectName}-nat-role
+      Description: NAT instance - Session Manager access only, no other permissions
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  NatInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: UseNatInstance
+    Properties:
+      InstanceProfileName: !Sub ${ProjectName}-nat-profile
+      Roles: [!Ref NatInstanceRole]
+
+  NatLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: UseNatInstance
+    Properties:
+      LaunchTemplateName: !Sub ${ProjectName}-nat-lt
+      LaunchTemplateData:
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+
+  NatInstance:
+    Type: AWS::EC2::Instance
+    Condition: UseNatInstance
+    Properties:
+      ImageId: !Ref NatAmiId
+      InstanceType: !Ref NatInstanceType
+      IamInstanceProfile: !Ref NatInstanceProfile
+      SourceDestCheck: false
+      LaunchTemplate:
+        LaunchTemplateId: !Ref NatLaunchTemplate
+        Version: !GetAtt NatLaunchTemplate.LatestVersionNumber
+      NetworkInterfaces:
+        - DeviceIndex: "0"
+          SubnetId: !Ref PublicSubnetA
+          AssociatePublicIpAddress: true
+          GroupSet: [!Ref NatSecurityGroup]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          # Turns Amazon Linux 2023 into a NAT instance for the private app subnets.
+          set -euxo pipefail
+          dnf install -y iptables-services
+          echo "net.ipv4.ip_forward = 1" > /etc/sysctl.d/90-nat.conf
+          sysctl -p /etc/sysctl.d/90-nat.conf
+          IFACE=$(ip route show default | awk '{print $5}' | head -n1)
+          iptables -t nat -A POSTROUTING -o "$IFACE" -j MASQUERADE
+          iptables -F FORWARD
+          service iptables save
+          systemctl enable --now iptables
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-nat" }
+        - { Key: Project, Value: !Ref ProjectName }
+        - { Key: Role, Value: nat }
+
+  # Self-healing: recover the NAT instance automatically if the underlying host fails
+  NatInstanceRecoveryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseNatInstance
+    Properties:
+      AlarmName: !Sub ${ProjectName}-nat-auto-recover
+      AlarmDescription: Recovers the NAT instance when the AWS system status check fails
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_System
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref NatInstance }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Sub arn:${AWS::Partition}:automate:${AWS::Region}:ec2:recover
+        - Fn::ImportValue: !Sub ${ProjectName}-OpsAlertTopicArn
+
+  NatInstanceRebootAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: UseNatInstance
+    Properties:
+      AlarmName: !Sub ${ProjectName}-nat-auto-reboot
+      AlarmDescription: Reboots the NAT instance when the instance status check fails
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed_Instance
+      Dimensions:
+        - { Name: InstanceId, Value: !Ref NatInstance }
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      AlarmActions:
+        - !Sub arn:${AWS::Partition}:automate:${AWS::Region}:ec2:reboot
+        - Fn::ImportValue: !Sub ${ProjectName}-OpsAlertTopicArn
+
+  NatGatewayEip:
+    Type: AWS::EC2::EIP
+    Condition: UseNatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-nat-eip" }
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: UseNatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-natgw" }
+
+  # ---------------------------------------------------------------------------
+  # VPC flow logs - shows rejected traffic (attacks, misconfigured rules)
+  # ---------------------------------------------------------------------------
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: EnableFlowLogs
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/vpc/flow-logs
+      RetentionInDays: !Ref LogRetentionDays
+
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Condition: EnableFlowLogs
+    Properties:
+      RoleName: !Sub ${ProjectName}-flowlogs-role
+      Description: Allows VPC Flow Logs to write to its own log group only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: vpc-flow-logs.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub ${FlowLogGroup.Arn}
+              - Effect: Allow
+                Action: logs:DescribeLogGroups
+                Resource: "*"
+
+  VpcFlowLog:
+    Type: AWS::EC2::FlowLog
+    Condition: EnableFlowLogs
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: !Ref FlowLogTrafficType
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 600
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-vpc-flowlog" }
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub "${ProjectName}-VpcId" }
+  VpcCidr:
+    Value: !Ref VpcCidr
+    Export: { Name: !Sub "${ProjectName}-VpcCidr" }
+  PublicSubnetIds:
+    Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+    Export: { Name: !Sub "${ProjectName}-PublicSubnetIds" }
+  AppSubnetIds:
+    Value: !Join [",", [!Ref AppSubnetA, !Ref AppSubnetB]]
+    Export: { Name: !Sub "${ProjectName}-AppSubnetIds" }
+  DataSubnetIds:
+    Value: !Join [",", [!Ref DataSubnetA, !Ref DataSubnetB]]
+    Export: { Name: !Sub "${ProjectName}-DataSubnetIds" }
+  DataSubnetA:
+    Value: !Ref DataSubnetA
+    Export: { Name: !Sub "${ProjectName}-DataSubnetA" }
+  DataSubnetB:
+    Value: !Ref DataSubnetB
+    Export: { Name: !Sub "${ProjectName}-DataSubnetB" }
+  NatInstanceId:
+    Condition: UseNatInstance
+    Value: !Ref NatInstance
+```
+
+### *__V49_02-security.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 02 (security groups):
+  chained security groups - internet -> ALB -> web servers -> database / EFS.
+  Every tier only accepts traffic from the tier in front of it (defense in depth).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+
+Resources:
+  AlbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectName}-alb-sg
+      GroupDescription: Application Load Balancer - HTTP/HTTPS from the internet
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP from internet }
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS from internet }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-alb-sg" }
+
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectName}-web-sg
+      GroupDescription: Web servers - HTTP from the ALB only, no SSH (Session Manager is used)
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref AlbSecurityGroup
+          Description: HTTP from ALB
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: HTTPS to AWS APIs and updates via NAT }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: HTTP package repositories via NAT }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-web-sg" }
+
+  DbSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectName}-db-sg
+      GroupDescription: RDS MariaDB - port 3306 from web servers only
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+          Description: MariaDB from web servers
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: No outbound traffic }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-db-sg" }
+
+  EfsSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub ${ProjectName}-efs-sg
+      GroupDescription: EFS mount targets - NFS from web servers only
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 2049
+          ToPort: 2049
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+          Description: NFS from web servers
+      SecurityGroupEgress:
+        - { IpProtocol: "-1", CidrIp: 127.0.0.1/32, Description: No outbound traffic }
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-efs-sg" }
+
+  # Egress rules as separate resources to avoid circular references between groups
+  AlbEgressToWeb:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref AlbSecurityGroup
+      IpProtocol: tcp
+      FromPort: 80
+      ToPort: 80
+      DestinationSecurityGroupId: !Ref WebSecurityGroup
+      Description: HTTP to web servers only
+
+  WebEgressToDb:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref WebSecurityGroup
+      IpProtocol: tcp
+      FromPort: 3306
+      ToPort: 3306
+      DestinationSecurityGroupId: !Ref DbSecurityGroup
+      Description: MariaDB
+
+  WebEgressToEfs:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref WebSecurityGroup
+      IpProtocol: tcp
+      FromPort: 2049
+      ToPort: 2049
+      DestinationSecurityGroupId: !Ref EfsSecurityGroup
+      Description: NFS to EFS
+
+Outputs:
+  AlbSecurityGroupId:
+    Value: !Ref AlbSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-AlbSecurityGroupId" }
+  WebSecurityGroupId:
+    Value: !Ref WebSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-WebSecurityGroupId" }
+  DbSecurityGroupId:
+    Value: !Ref DbSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-DbSecurityGroupId" }
+  EfsSecurityGroupId:
+    Value: !Ref EfsSecurityGroup
+    Export: { Name: !Sub "${ProjectName}-EfsSecurityGroupId" }
+```
+
+### *__V49_03-data.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 03 (storage and database):
+  RDS MariaDB in private data subnets (Multi-AZ), EFS for shared WordPress files,
+  S3 bucket for backups (30 days) and generated secrets in Secrets Manager.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  BucketSuffix:
+    Type: String
+    Default: 03timnor-01
+    AllowedPattern: "^[a-z0-9-]{3,30}$"
+  DbName:
+    Type: String
+    Default: wordpress
+    AllowedPattern: "^[a-zA-Z][a-zA-Z0-9_]{1,30}$"
+  DbInstanceClass:
+    Type: String
+    Default: db.t4g.micro
+    Description: db.t4g.micro / db.t3.micro are free tier eligible (single-AZ).
+  DbEngineVersion:
+    Type: String
+    Default: "11.4"
+    Description: RDS for MariaDB major version (11.4 is an LTS release).
+  DbAllocatedStorage:
+    Type: Number
+    Default: 20
+    MinValue: 20
+  DbMaxAllocatedStorage:
+    Type: Number
+    Default: 50
+    Description: Storage autoscaling ceiling (database grows about 100 MB/month).
+  DbMultiAZ:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      true = standby in the second AZ (requirement - survive the loss of an AZ).
+      false = cheaper lab mode, inside the free tier.
+  DbBackupRetentionDays:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 35
+    Description: >-
+      Automated RDS snapshots (point-in-time restore). 1 day is the maximum on AWS Free plan accounts;
+      the 30-day requirement is met by the nightly dumps in the S3 backup bucket. Use 7 on a paid plan.
+  DbDeletionProtection:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Conditions:
+  IsMultiAZ: !Equals [!Ref DbMultiAZ, "true"]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Secrets - generated by AWS, never stored in the repository or on disk
+  # ---------------------------------------------------------------------------
+  DbMasterSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Nordvik portal - RDS master credentials
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "nordvikdbadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 32
+        ExcludePunctuation: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-db-master-secret" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+  WpAdminSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Nordvik portal - initial WordPress administrator
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "nordvikadmin"}'
+        GenerateStringKey: password
+        PasswordLength: 24
+        ExcludePunctuation: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-wp-admin-secret" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+  # ---------------------------------------------------------------------------
+  # Database - managed MariaDB, private, encrypted, TLS required
+  # ---------------------------------------------------------------------------
+  DbSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: !Sub ${ProjectName}-db-subnets
+      DBSubnetGroupDescription: Private data subnets in two Availability Zones
+      SubnetIds:
+        - Fn::ImportValue: !Sub ${ProjectName}-DataSubnetA
+        - Fn::ImportValue: !Sub ${ProjectName}-DataSubnetB
+
+  DbParameterGroup:
+    Type: AWS::RDS::DBParameterGroup
+    Properties:
+      DBParameterGroupName: !Sub ${ProjectName}-db-params
+      Description: Nordvik MariaDB - TLS required, slow query log enabled
+      Family: !Sub mariadb${DbEngineVersion}
+      # MariaDB 11 parameter names (slow_query_log / long_query_time were renamed)
+      Parameters:
+        require_secure_transport: "1"
+        log_slow_query: "1"
+        log_slow_query_time: "2"
+        log_output: FILE
+        character_set_server: utf8mb4
+        collation_server: utf8mb4_unicode_ci
+
+  # Pre-created so the log retention is controlled (RDS would otherwise create them without expiry)
+  DbErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/rds/instance/${ProjectName}-db/error
+      RetentionInDays: !Ref LogRetentionDays
+
+  DbSlowQueryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/rds/instance/${ProjectName}-db/slowquery
+      RetentionInDays: !Ref LogRetentionDays
+
+  Database:
+    Type: AWS::RDS::DBInstance
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    DependsOn: [DbErrorLogGroup, DbSlowQueryLogGroup]
+    Properties:
+      DBInstanceIdentifier: !Sub ${ProjectName}-db
+      Engine: mariadb
+      EngineVersion: !Ref DbEngineVersion
+      DBInstanceClass: !Ref DbInstanceClass
+      DBName: !Ref DbName
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DbMasterSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DbMasterSecret}:SecretString:password}}"
+      AllocatedStorage: !Ref DbAllocatedStorage
+      MaxAllocatedStorage: !Ref DbMaxAllocatedStorage
+      StorageType: gp3
+      StorageEncrypted: true
+      MultiAZ: !If [IsMultiAZ, true, false]
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DbSubnetGroup
+      DBParameterGroupName: !Ref DbParameterGroup
+      VPCSecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-DbSecurityGroupId
+      BackupRetentionPeriod: !Ref DbBackupRetentionDays
+      PreferredBackupWindow: "00:30-01:00"
+      PreferredMaintenanceWindow: "sun:02:00-sun:03:00"
+      AutoMinorVersionUpgrade: true
+      CopyTagsToSnapshot: true
+      DeletionProtection: !Ref DbDeletionProtection
+      EnableCloudwatchLogsExports: [error, slowquery]
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-db" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+  # ---------------------------------------------------------------------------
+  # Shared file storage - wp-content (uploads, themes, plugins) survives server replacement
+  # ---------------------------------------------------------------------------
+  FileSystem:
+    Type: AWS::EFS::FileSystem
+    DeletionPolicy: Delete
+    Properties:
+      Encrypted: true
+      PerformanceMode: generalPurpose
+      ThroughputMode: bursting
+      BackupPolicy:
+        Status: DISABLED
+      LifecyclePolicies:
+        - TransitionToIA: AFTER_30_DAYS
+        - TransitionToPrimaryStorageClass: AFTER_1_ACCESS
+      FileSystemPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyUnencryptedTransport
+            Effect: Deny
+            Principal: { AWS: "*" }
+            Action: "*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+          - Sid: AllowIamAuthorisedClientsViaMountTarget
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action:
+              - elasticfilesystem:ClientMount
+              - elasticfilesystem:ClientWrite
+              # Without root access EFS squashes root to nobody and the bootstrap cannot create folders
+              - elasticfilesystem:ClientRootAccess
+            Condition:
+              Bool:
+                elasticfilesystem:AccessedViaMountTarget: "true"
+      FileSystemTags:
+        - { Key: Name, Value: !Sub "${ProjectName}-efs" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+  MountTargetA:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId:
+        Fn::ImportValue: !Sub ${ProjectName}-DataSubnetA
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-EfsSecurityGroupId
+
+  MountTargetB:
+    Type: AWS::EFS::MountTarget
+    Properties:
+      FileSystemId: !Ref FileSystem
+      SubnetId:
+        Fn::ImportValue: !Sub ${ProjectName}-DataSubnetB
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-EfsSecurityGroupId
+
+  # ---------------------------------------------------------------------------
+  # Backup bucket - object storage outside the servers, 30 days of history
+  #   db/<date>/...sql.gz         daily database dump, expires after 30 days
+  #   files/wp-content/...        incremental file sync; old versions kept 30 days
+  # The bucket policy that stops the servers from deleting is in stack 04 (IAM).
+  # ---------------------------------------------------------------------------
+  BackupBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub ${ProjectName}-backup-${BucketSuffix}
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-db-dumps-after-30-days
+            Status: Enabled
+            Prefix: db/
+            ExpirationInDays: 30
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 1
+          - Id: keep-file-versions-30-days
+            Status: Enabled
+            Prefix: files/
+            NoncurrentVersionExpiration:
+              NoncurrentDays: 30
+          - Id: housekeeping
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+            ExpiredObjectDeleteMarker: true
+      Tags:
+        - { Key: Name, Value: !Sub "${ProjectName}-backup-${BucketSuffix}" }
+        - { Key: Project, Value: !Ref ProjectName }
+
+Outputs:
+  DbEndpoint:
+    Value: !GetAtt Database.Endpoint.Address
+    Export: { Name: !Sub "${ProjectName}-DbEndpoint" }
+  DbInstanceId:
+    Value: !Ref Database
+    Export: { Name: !Sub "${ProjectName}-DbInstanceId" }
+  DbName:
+    Value: !Ref DbName
+    Export: { Name: !Sub "${ProjectName}-DbName" }
+  DbMasterSecretArn:
+    Value: !Ref DbMasterSecret
+    Export: { Name: !Sub "${ProjectName}-DbMasterSecretArn" }
+  WpAdminSecretArn:
+    Value: !Ref WpAdminSecret
+    Export: { Name: !Sub "${ProjectName}-WpAdminSecretArn" }
+  FileSystemId:
+    Value: !Ref FileSystem
+    Export: { Name: !Sub "${ProjectName}-FileSystemId" }
+  FileSystemArn:
+    Value: !GetAtt FileSystem.Arn
+    Export: { Name: !Sub "${ProjectName}-FileSystemArn" }
+  BackupBucketName:
+    Value: !Ref BackupBucket
+    Export: { Name: !Sub "${ProjectName}-BackupBucketName" }
+  BackupBucketArn:
+    Value: !GetAtt BackupBucket.Arn
+    Export: { Name: !Sub "${ProjectName}-BackupBucketArn" }
+```
+
+### *__V49_04-iam.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 04 (IAM, least privilege):
+  IT operations admin role (3 people, MFA + office network), read-only consultant role,
+  web server role (secrets, EFS, backup write without delete, logs/metrics) and the backup bucket policy.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  AdminCidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
+    Description: >-
+      Network allowed to administer the environment. Lab - your own public IP/32.
+      Production - Nordvik office network 198.51.100.0/24.
+  RequireMfa:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Require MFA to assume the IT operations and consultant roles.
+  ConsultantAccountId:
+    Type: String
+    Default: ""
+    AllowedPattern: "^$|^[0-9]{12}$"
+    Description: Optional - the external consultant's own AWS account (cross-account access). Empty = IAM user in this account.
+  ConsultantExternalId:
+    Type: String
+    Default: ""
+    NoEcho: true
+    Description: >-
+      External ID the consultant must present when assuming the role cross-account.
+      Agree on a random value with the consultant and pass it at deploy time - never commit it.
+
+Rules:
+  ExternalIdRequiredForCrossAccount:
+    RuleCondition: !Not [!Equals [!Ref ConsultantAccountId, ""]]
+    Assertions:
+      - Assert: !Not [!Equals [!Ref ConsultantExternalId, ""]]
+        AssertDescription: ConsultantExternalId must be set when ConsultantAccountId is used.
+
+Conditions:
+  MfaRequired: !Equals [!Ref RequireMfa, "true"]
+  ConsultantIsExternal: !Not [!Equals [!Ref ConsultantAccountId, ""]]
+
+Resources:
+  # ===========================================================================
+  # 1. Web server role - what the EC2 instances may do (no access keys on the servers)
+  # ===========================================================================
+  WebServerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-web-role
+      Description: Nordvik web servers - read DB secrets, mount EFS, write (not delete) backups, ship logs and metrics
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        # Session Manager instead of SSH - no open port 22, every session is logged in CloudTrail
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: read-application-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - Fn::ImportValue: !Sub ${ProjectName}-DbMasterSecretArn
+                  - Fn::ImportValue: !Sub ${ProjectName}-WpAdminSecretArn
+        - PolicyName: mount-shared-file-system
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticfilesystem:ClientMount
+                  - elasticfilesystem:ClientWrite
+                  - elasticfilesystem:ClientRootAccess   # bootstrap runs as root on the shared file system
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-FileSystemArn
+              - Effect: Allow
+                Action: elasticfilesystem:DescribeMountTargets
+                Resource: "*"
+        - PolicyName: backup-read-write-no-delete
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ListBackupBucket
+                Effect: Allow
+                Action:
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Sid: ReadWriteBackupObjects
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                  - s3:AbortMultipartUpload
+                  - s3:ListMultipartUploadParts
+                Resource: !Sub
+                  - "${BucketArn}/*"
+                  - BucketArn:
+                      Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Sid: ExplicitlyDenyDelete
+                Effect: Deny
+                Action:
+                  - s3:DeleteObject
+                  - s3:DeleteObjectVersion
+                  - s3:DeleteBucket
+                  - s3:PutLifecycleConfiguration
+                  - s3:PutBucketVersioning
+                  - s3:PutBucketPolicy
+                  - s3:DeleteBucketPolicy
+                Resource:
+                  - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+                  - !Sub
+                    - "${BucketArn}/*"
+                    - BucketArn:
+                        Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+        - PolicyName: ship-logs-and-metrics
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CustomMetricsInAgentNamespaceOnly
+                Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: CWAgent
+              - Sid: WriteOwnLogGroups
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource: !Sub arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/web/*
+              - Sid: AgentDimensionLookup
+                Effect: Allow
+                Action:
+                  - ec2:DescribeTags
+                  - ec2:DescribeVolumes
+                  - logs:DescribeLogGroups
+                Resource: "*"
+        - PolicyName: signal-cloudformation
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudformation:SignalResource
+                Resource: !Sub arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-app/*
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  WebServerInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub ${ProjectName}-web-profile
+      Roles: [!Ref WebServerRole]
+
+  # Resource policy as a second lock: even if the role policy were widened, the bucket refuses deletes
+  BackupBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyDeleteForServersAndConsultant
+            Effect: Deny
+            Principal:
+              AWS:
+                - !GetAtt WebServerRole.Arn
+                - !GetAtt ConsultantRole.Arn
+            Action:
+              - s3:DeleteObject
+              - s3:DeleteObjectVersion
+              - s3:PutLifecycleConfiguration
+              - s3:PutBucketVersioning
+            Resource:
+              - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn:
+                    Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+          - Sid: DenyConsultantReadingBackupData
+            Effect: Deny
+            Principal:
+              AWS: !GetAtt ConsultantRole.Arn
+            Action: s3:GetObject*
+            Resource: !Sub
+              - "${BucketArn}/*"
+              - BucketArn:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - !Sub
+                - "${BucketArn}/*"
+                - BucketArn:
+                    Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  # ===========================================================================
+  # 2. IT operations (3 people) - administer the whole environment
+  #    Users sit in a group that may only assume the role; the role carries the rights.
+  # ===========================================================================
+  ItOpsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-it-ops-admin
+      Description: Nordvik IT operations - full operation of the portal environment from the office network with MFA
+      MaxSessionDuration: 14400
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: [sts:AssumeRole, sts:TagSession]
+            Condition: !If
+              - MfaRequired
+              - IpAddress:
+                  aws:SourceIp: !Ref AdminCidr
+                Bool:
+                  aws:MultiFactorAuthPresent: "true"
+              - IpAddress:
+                  aws:SourceIp: !Ref AdminCidr
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/IAMReadOnlyAccess
+      Policies:
+        - PolicyName: manage-nordvik-iam-resources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageProjectRolesAndProfiles
+                Effect: Allow
+                Action: iam:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${ProjectName}/*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:group/${ProjectName}-consultants
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: "*"
+        - PolicyName: guardrails
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: NoPrivilegeEscalationOnOwnRoleOrGroup
+                Effect: Deny
+                Action:
+                  - iam:AttachRolePolicy
+                  - iam:DetachRolePolicy
+                  - iam:PutRolePolicy
+                  - iam:DeleteRolePolicy
+                  - iam:UpdateAssumeRolePolicy
+                  - iam:DeleteRole
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-it-ops-admin
+              - Sid: DataMustStayInSweden
+                Effect: Deny
+                NotAction:
+                  - iam:*
+                  - sts:*
+                  - organizations:*
+                  - account:*
+                  - budgets:*
+                  - ce:*
+                  - cur:*
+                  - billing:*
+                  - aws-portal:*
+                  - pricing:*
+                  - support:*
+                  - health:*
+                  - trustedadvisor:*
+                  - cloudfront:*
+                  - route53:*
+                  - route53domains:*
+                  - wafv2:*
+                  - acm:*
+                  - s3:ListAllMyBuckets
+                  - s3:GetAccountPublicAccessBlock
+                  - notifications:*
+                # The account-wide budget stack (V49_08) is the only thing allowed in us-east-1
+                NotResource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:stack/${ProjectName}-budget/*
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:changeSet/*
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: eu-north-1
+              - Sid: ProtectAuditTrail
+                Effect: Deny
+                Action:
+                  - cloudtrail:StopLogging
+                  - cloudtrail:DeleteTrail
+                  - cloudtrail:UpdateTrail
+                  - cloudtrail:PutEventSelectors
+                Resource: "*"
+              - Sid: ShellAccessOnlyFromAdminNetwork
+                Effect: Deny
+                Action:
+                  - ssm:StartSession
+                  - ssm:SendCommand
+                Resource: "*"
+                Condition:
+                  NotIpAddress:
+                    aws:SourceIp: !Ref AdminCidr
+                  Bool:
+                    aws:ViaAWSService: "false"
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  ItOpsGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub ${ProjectName}-it-ops
+      Policies:
+        - PolicyName: assume-it-ops-role
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt ItOpsRole.Arn
+      ManagedPolicyArns:
+        - !Ref SelfServiceCredentialsPolicy
+
+  # Shared by both groups: users can set their own password and MFA device, nothing else
+  SelfServiceCredentialsPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub ${ProjectName}-self-service-credentials
+      Description: Lets a Nordvik user manage only their own password and MFA device
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ManageOwnPasswordAndMfa
+            Effect: Allow
+            Action:
+              - iam:ChangePassword
+              - iam:GetUser
+              - iam:ListMFADevices
+              - iam:EnableMFADevice
+              - iam:ResyncMFADevice
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:user/${ProjectName}/${!aws:username}"
+          - Sid: CreateOwnVirtualMfa
+            Effect: Allow
+            Action: iam:CreateVirtualMFADevice
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:mfa/*"
+          - Sid: ReadPasswordPolicy
+            Effect: Allow
+            Action:
+              - iam:GetAccountPasswordPolicy
+              - iam:ListVirtualMFADevices
+            Resource: "*"
+
+  # ===========================================================================
+  # 3. External consultant - read only: instances, alarms, logs. No data, no secrets, no shell.
+  # ===========================================================================
+  ConsultantRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-consultant-readonly
+      Description: External consultant - view instances, alarms and logs only
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !If
+                - ConsultantIsExternal
+                - !Sub arn:${AWS::Partition}:iam::${ConsultantAccountId}:root
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: sts:AssumeRole
+            # Cross-account: the consultant's account must present the External ID.
+            # Same account: the consultant user must be signed in with MFA.
+            Condition: !If
+              - ConsultantIsExternal
+              - StringEquals:
+                  sts:ExternalId: !Ref ConsultantExternalId
+              - !If
+                - MfaRequired
+                - Bool:
+                    aws:MultiFactorAuthPresent: "true"
+                - !Ref AWS::NoValue
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/job-function/ViewOnlyAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/CloudWatchReadOnlyAccess
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonEC2ReadOnlyAccess
+      Policies:
+        - PolicyName: deny-data-and-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: NoDataOrSecretAccess
+                Effect: Deny
+                Action:
+                  - s3:GetObject*
+                  - secretsmanager:GetSecretValue
+                  - ssm:GetParameter*
+                  - ssm:StartSession
+                  - ssm:SendCommand
+                  - ec2:GetPasswordData
+                  - rds-db:connect
+                  - kms:Decrypt
+                Resource: "*"
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  ConsultantGroup:
+    Type: AWS::IAM::Group
+    Properties:
+      GroupName: !Sub ${ProjectName}-consultants
+      Policies:
+        - PolicyName: assume-consultant-role
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sts:AssumeRole
+                Resource: !GetAtt ConsultantRole.Arn
+      ManagedPolicyArns:
+        - !Ref SelfServiceCredentialsPolicy
+
+Outputs:
+  WebServerInstanceProfileArn:
+    Value: !GetAtt WebServerInstanceProfile.Arn
+    Export: { Name: !Sub "${ProjectName}-WebServerInstanceProfileArn" }
+  WebServerRoleArn:
+    Value: !GetAtt WebServerRole.Arn
+    Export: { Name: !Sub "${ProjectName}-WebServerRoleArn" }
+  ItOpsRoleArn:
+    Value: !GetAtt ItOpsRole.Arn
+  ItOpsSwitchRoleUrl:
+    Value: !Sub https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${ItOpsRole}&displayName=Nordvik-ITOps
+  ConsultantRoleArn:
+    Value: !GetAtt ConsultantRole.Arn
+  ConsultantSwitchRoleUrl:
+    Value: !Sub https://signin.aws.amazon.com/switchrole?account=${AWS::AccountId}&roleName=${ConsultantRole}&displayName=Nordvik-Consultant
+```
+
+### *__V49_05-app.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 05 (compute):
+  Application Load Balancer, launch template with WordPress bootstrap, Auto Scaling group across
+  two Availability Zones with CPU target tracking and month-end scheduled scaling, optional WAF,
+  web log groups and automated weekly patching with Systems Manager.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  AdminCidr:
+    Type: String
+    AllowedPattern: "^([0-9]{1,3}\\.){3}[0-9]{1,3}/([0-9]|[1-2][0-9]|3[0-2])$"
+    Description: Only this network can reach /wp-admin and /wp-login.php (lab - own IP/32, production - 198.51.100.0/24).
+  AlertEmail:
+    Type: String
+    Description: E-mail of the initial WordPress administrator.
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    Description: t3.micro is free tier eligible in eu-north-1 and handles about 30 concurrent visitors below 70 percent CPU.
+  AmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Latest Amazon Linux 2023 - resolved on every deploy, so a redeploy rolls out a patched image.
+  MinSize:
+    Type: Number
+    Default: 2
+    MinValue: 2
+    Description: At least one server per Availability Zone.
+  MaxSize:
+    Type: Number
+    Default: 6
+  MonthEndMinSize:
+    Type: Number
+    Default: 4
+    Description: Pre-warmed capacity from the 25th to the 2nd (120 visitors / about 30 per server).
+  CpuTargetPercent:
+    Type: Number
+    Default: 60
+    Description: Target tracking keeps average CPU here, below the 70 percent alarm threshold.
+  WordPressVersion:
+    Type: String
+    Default: latest
+    Description: WordPress core version (pin, for example 6.8.3, for fully repeatable builds).
+  WordPressLocale:
+    Type: String
+    Default: en_US
+  CertificateArn:
+    Type: String
+    Default: ""
+    Description: Optional ACM certificate ARN (eu-north-1). Empty = HTTP only (lab without a domain).
+  DomainName:
+    Type: String
+    Default: ""
+    Description: Optional public host name, for example portal.nordvik.se. Empty = use the ALB DNS name.
+  EnableWaf:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: AWS WAF with managed rules (about 8-10 USD/month extra).
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Conditions:
+  HasCertificate: !Not [!Equals [!Ref CertificateArn, ""]]
+  HasDomain: !Not [!Equals [!Ref DomainName, ""]]
+  CreateWaf: !Equals [!Ref EnableWaf, "true"]
+
+Resources:
+  # ===========================================================================
+  # Log groups for the web tier (created before the servers start shipping logs)
+  # ===========================================================================
+  HttpdAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/httpd-access
+      RetentionInDays: !Ref LogRetentionDays
+
+  HttpdErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/httpd-error
+      RetentionInDays: !Ref LogRetentionDays
+
+  PhpErrorLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/php-error
+      RetentionInDays: !Ref LogRetentionDays
+
+  BootstrapLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/bootstrap
+      RetentionInDays: !Ref LogRetentionDays
+
+  BackupLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/backup
+      RetentionInDays: !Ref LogRetentionDays
+
+  # ===========================================================================
+  # Application Load Balancer
+  # ===========================================================================
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub ${ProjectName}-alb
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-PublicSubnetIds" }]
+      SecurityGroups:
+        - Fn::ImportValue: !Sub ${ProjectName}-AlbSecurityGroupId
+      LoadBalancerAttributes:
+        - { Key: routing.http.drop_invalid_header_fields.enabled, Value: "true" }
+        - { Key: routing.http.desync_mitigation_mode, Value: defensive }
+        - { Key: idle_timeout.timeout_seconds, Value: "60" }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  WebTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub ${ProjectName}-web-tg
+      VpcId:
+        Fn::ImportValue: !Sub ${ProjectName}-VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /healthz.php
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      Matcher: { HttpCode: "200" }
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "30" }
+        - { Key: load_balancing.algorithm.type, Value: least_outstanding_requests }
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  HttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTP
+      Port: 80
+      DefaultActions: !If
+        - HasCertificate
+        - - Type: redirect
+            RedirectConfig: { Protocol: HTTPS, Port: "443", StatusCode: HTTP_301 }
+        - - Type: forward
+            TargetGroupArn: !Ref WebTargetGroup
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Condition: HasCertificate
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Protocol: HTTPS
+      Port: 443
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  # --- Administrative access restricted at the edge (before traffic reaches any server) ---
+  # admin-ajax.php is used by front-end features for all visitors and stays open
+  AdminAjaxRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 10
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin/admin-ajax.php] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  AdminFromAdminNetworkRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 20
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin, /wp-admin/*, /wp-login.php, /xmlrpc.php] }
+        - Field: source-ip
+          SourceIpConfig: { Values: [!Ref AdminCidr] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref WebTargetGroup
+
+  AdminBlockedRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 30
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-admin, /wp-admin/*, /wp-login.php, /xmlrpc.php] }
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig:
+            StatusCode: "403"
+            ContentType: text/plain
+            MessageBody: Administrative access is only allowed from the Nordvik office network.
+
+  # Internal files that must never be served
+  SensitiveFilesRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: !If [HasCertificate, !Ref HttpsListener, !Ref HttpListener]
+      Priority: 40
+      Conditions:
+        - Field: path-pattern
+          PathPatternConfig: { Values: [/wp-config.php*, /.ht*, /readme.html, /license.txt, /wp-content/debug.log] }
+      Actions:
+        - Type: fixed-response
+          FixedResponseConfig: { StatusCode: "404", ContentType: text/plain, MessageBody: Not found }
+
+  # ===========================================================================
+  # Optional AWS WAF - extra layer for OWASP top 10, known bad inputs and rate limiting
+  # ===========================================================================
+  WebAcl:
+    Type: AWS::WAFv2::WebACL
+    Condition: CreateWaf
+    Properties:
+      Name: !Sub ${ProjectName}-waf
+      Scope: REGIONAL
+      DefaultAction: { Allow: {} }
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub ${ProjectName}-waf
+      Rules:
+        - Name: aws-common
+          Priority: 1
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+              # Allow normal media uploads (default body limit is 8 KB)
+              RuleActionOverrides:
+                - Name: SizeRestrictions_BODY
+                  ActionToUse: { Count: {} }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-common }
+        - Name: aws-known-bad-inputs
+          Priority: 2
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesKnownBadInputsRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-known-bad-inputs }
+        - Name: aws-wordpress
+          Priority: 3
+          OverrideAction: { None: {} }
+          Statement:
+            ManagedRuleGroupStatement: { VendorName: AWS, Name: AWSManagedRulesWordPressRuleSet }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: aws-wordpress }
+        - Name: rate-limit-per-ip
+          Priority: 4
+          Action: { Block: {} }
+          Statement:
+            RateBasedStatement: { Limit: 1000, AggregateKeyType: IP }
+          VisibilityConfig: { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: rate-limit-per-ip }
+
+  WebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Condition: CreateWaf
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !GetAtt WebAcl.Arn
+
+  # ===========================================================================
+  # Launch template - every server is built identically from this definition
+  # ===========================================================================
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub ${ProjectName}-web-lt
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - { Key: Project, Value: !Ref ProjectName }
+      LaunchTemplateData:
+        ImageId: !Ref AmiId
+        InstanceType: !Ref InstanceType
+        # 1-minute EC2 metrics so target tracking reacts within minutes to the month-end peak
+        # (about 2 USD/month per server; basic 5-minute metrics would delay scale-out by 10-15 minutes)
+        Monitoring:
+          Enabled: true
+        IamInstanceProfile:
+          Arn:
+            Fn::ImportValue: !Sub ${ProjectName}-WebServerInstanceProfileArn
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub ${ProjectName}-WebSecurityGroupId
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+          InstanceMetadataTags: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: 8
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${ProjectName}-web" }
+              - { Key: Project, Value: !Ref ProjectName }
+              - { Key: Role, Value: web }
+              - { Key: PatchGroup, Value: !Sub "${ProjectName}-web" }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub "${ProjectName}-web-root" }
+              - { Key: Project, Value: !Ref ProjectName }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # Nordvik tenant portal - web server bootstrap (Amazon Linux 2023).
+              # WordPress core on local disk, shared wp-content on EFS, secrets read at boot
+              # through the instance role. No keys or passwords are stored in this script.
+              set -euo pipefail
+              exec > >(tee -a /var/log/nordvik-bootstrap.log) 2>&1
+
+              REGION="${AWS::Region}"
+              STACK="${AWS::StackName}"
+              EFS_ID="${EfsId}"
+              DB_HOST="${DbHost}"
+              DB_NAME="${DbName}"
+              DB_SECRET_ARN="${DbSecretArn}"
+              WP_SECRET_ARN="${WpSecretArn}"
+              SITE_URL="${SiteUrl}"
+              ADMIN_EMAIL="${AlertEmail}"
+              BACKUP_BUCKET="${BackupBucket}"
+              WP_VERSION="${WordPressVersion}"
+              WP_LOCALE="${WordPressLocale}"
+              PROJECT="${ProjectName}"
+
+              # On failure: copy this log to the backup bucket (files/bootstrap-failures/) before signalling,
+              # so the cause can be read even after the instance has been terminated.
+              signal() {
+                if [ "$1" != "0" ]; then
+                  { echo "----- service status -----"
+                    systemctl --no-pager status php-fpm httpd 2>&1 | tail -30
+                    echo "----- journal -----"
+                    journalctl --no-pager -u php-fpm -u httpd -n 60 2>&1; } >> /var/log/nordvik-bootstrap.log
+                  aws s3 cp /var/log/nordvik-bootstrap.log \
+                    "s3://$BACKUP_BUCKET/files/bootstrap-failures/$(hostname)-$(date -u +%Y%m%dT%H%M%SZ).log" --region "$REGION" || true
+                fi
+                /opt/aws/bin/cfn-signal -e "$1" --stack "$STACK" --resource WebAutoScalingGroup --region "$REGION" || true
+              }
+              trap 'echo "BOOTSTRAP FAILED at line $LINENO: $BASH_COMMAND"; signal 1' ERR
+
+              echo "== 1/8 Swap and packages"
+              # 1 GiB swap as a safety margin on a 1 GiB server - short memory peaks slow down instead of crashing
+              if [ ! -f /swapfile ]; then
+                fallocate -l 1G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+                echo "/swapfile none swap defaults 0 0" >> /etc/fstab
+                sysctl -w vm.swappiness=10 && echo "vm.swappiness = 10" > /etc/sysctl.d/90-swap.conf
+              fi
+              dnf install -y httpd php php-fpm php-mysqlnd php-gd php-mbstring php-xml php-intl php-opcache \
+                amazon-efs-utils amazon-cloudwatch-agent aws-cfn-bootstrap mariadb105 jq
+
+              echo "== 2/8 Mounting shared file system (TLS + IAM)"
+              mkdir -p /mnt/efs
+              grep -q "$EFS_ID" /etc/fstab || echo "$EFS_ID:/ /mnt/efs efs _netdev,tls,iam 0 0" >> /etc/fstab
+              for i in $(seq 1 30); do mount -a -t efs && mountpoint -q /mnt/efs && break; echo "EFS not ready ($i)"; sleep 10; done
+              mountpoint -q /mnt/efs
+              mkdir -p /mnt/efs/wp-content/themes /mnt/efs/wp-content/plugins /mnt/efs/wp-content/uploads /mnt/efs/config /mnt/efs/state
+              chown apache:apache /mnt/efs/wp-content /mnt/efs/wp-content/themes /mnt/efs/wp-content/plugins /mnt/efs/wp-content/uploads
+
+              echo "== 3/8 Reading secrets through the instance role"
+              DB_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$DB_SECRET_ARN" --query SecretString --output text)
+              DB_USER=$(jq -r .username <<<"$DB_JSON")
+              DB_PASS=$(jq -r .password <<<"$DB_JSON")
+              for i in $(seq 1 30); do MYSQL_PWD="$DB_PASS" mysql --ssl -h "$DB_HOST" -u "$DB_USER" -e "SELECT 1" "$DB_NAME" >/dev/null && break; echo "DB not ready ($i)"; sleep 10; done
+
+              echo "== 4/8 Installing WordPress core"
+              curl -fsSL -o /usr/local/bin/wp https://raw.githubusercontent.com/wp-cli/builds/gh-pages/phar/wp-cli.phar
+              chmod 755 /usr/local/bin/wp
+              WP="/usr/local/bin/wp --allow-root --path=/var/www/html"
+              rm -rf /var/www/html && mkdir -p /var/www/html
+              # Official tarball (no PHP zip extension needed); wp-content is replaced by the shared EFS copy
+              if [ "$WP_VERSION" = "latest" ]; then WP_URL="https://wordpress.org/latest.tar.gz"; else WP_URL="https://wordpress.org/wordpress-$WP_VERSION.tar.gz"; fi
+              curl -fsSL --retry 5 "$WP_URL" | tar -xz -C /var/www/html --strip-components=1
+              rm -rf /var/www/html/wp-content
+              ln -sfn /mnt/efs/wp-content /var/www/html/wp-content
+
+              echo "== 5/8 Writing configuration"
+              exec 9>/mnt/efs/state/bootstrap.lock
+              flock 9
+              if [ ! -s /mnt/efs/config/salts.php ]; then
+                { echo "<?php"
+                  for k in AUTH_KEY SECURE_AUTH_KEY LOGGED_IN_KEY NONCE_KEY AUTH_SALT SECURE_AUTH_SALT LOGGED_IN_SALT NONCE_SALT; do
+                    echo "define('$k', '$(openssl rand -base64 48 | tr -d '\n')');"
+                  done; } > /mnt/efs/config/salts.php
+              fi
+              chown root:apache /mnt/efs/config/salts.php && chmod 640 /mnt/efs/config/salts.php
+              cat > /var/www/html/wp-config.php <<'PHP'
+              <?php
+              // Generated at boot by the Nordvik bootstrap - do not edit on the server.
+              define('DB_NAME', '__DB_NAME__');
+              define('DB_USER', '__DB_USER__');
+              define('DB_PASSWORD', '__DB_PASS__');
+              define('DB_HOST', '__DB_HOST__');
+              define('DB_CHARSET', 'utf8mb4');
+              define('DB_COLLATE', '');
+              // TLS to RDS (the parameter group requires secure transport)
+              define('MYSQL_CLIENT_FLAGS', MYSQLI_CLIENT_SSL | MYSQLI_CLIENT_SSL_DONT_VERIFY_SERVER_CERT);
+              require_once '/mnt/efs/config/salts.php';
+              $table_prefix = 'wp_';
+              if (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https') { $_SERVER['HTTPS'] = 'on'; }
+              define('WP_HOME', '__SITE_URL__');
+              define('WP_SITEURL', '__SITE_URL__');
+              define('DISALLOW_FILE_EDIT', true);
+              define('AUTOMATIC_UPDATER_DISABLED', true);
+              define('FS_METHOD', 'direct');
+              define('WP_DEBUG', false);
+              if (!defined('ABSPATH')) { define('ABSPATH', __DIR__ . '/'); }
+              require_once ABSPATH . 'wp-settings.php';
+              PHP
+              sed -i -e "s|__DB_NAME__|$DB_NAME|" -e "s|__DB_USER__|$DB_USER|" -e "s|__DB_PASS__|$DB_PASS|" \
+                -e "s|__DB_HOST__|$DB_HOST|" -e "s|__SITE_URL__|$SITE_URL|g" /var/www/html/wp-config.php
+              chown root:apache /var/www/html/wp-config.php && chmod 640 /var/www/html/wp-config.php
+
+              if ! $WP core is-installed 2>/dev/null; then
+                echo "First server - installing the WordPress site"
+                WP_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$WP_SECRET_ARN" --query SecretString --output text)
+                $WP core install --url="$SITE_URL" --title="Nordvik Fastigheter Tenant Portal" \
+                  --admin_user="$(jq -r .username <<<"$WP_JSON")" --admin_password="$(jq -r .password <<<"$WP_JSON")" \
+                  --admin_email="$ADMIN_EMAIL" --skip-email
+                $WP theme install twentytwentyfive --activate || $WP theme install twentytwentyfour --activate
+                [ "$WP_LOCALE" = "en_US" ] || $WP language core install "$WP_LOCALE" --activate
+                $WP rewrite structure '/%postname%/'
+                chown -R apache:apache /mnt/efs/wp-content
+              fi
+              # Keep the portal out of search engines on every boot (noindex meta + robots.txt "Disallow: /")
+              $WP option update blog_public 0
+              # Static "under construction" start page - idempotent, so it is also added to existing sites
+              if ! $WP post list --post_type=page --name=under-construction --field=ID | grep -q .; then
+                PAGE_ID=$($WP post create --porcelain --post_type=page --post_status=publish \
+                  --post_name=under-construction --post_title="Nordvik Fastigheter - Hyresgästportal" \
+                  --post_content="<p><strong>Webbplatsen är under konstruktion.</strong> Hyresgästportalen öppnar snart. Kontakta Nordvik Fastigheter som vanligt under tiden.</p><p><em>This site is under construction. The tenant portal will open soon.</em></p>")
+                $WP option update show_on_front page
+                $WP option update page_on_front "$PAGE_ID"
+                $WP post delete 1 --force || true
+              fi
+              flock -u 9
+
+              echo "== 6/8 Configuring Apache and PHP"
+              cat > /var/www/html/.htaccess <<'HTACCESS'
+              # BEGIN WordPress
+              <IfModule mod_rewrite.c>
+              RewriteEngine On
+              RewriteBase /
+              RewriteRule ^index\.php$ - [L]
+              RewriteCond %{REQUEST_FILENAME} !-f
+              RewriteCond %{REQUEST_FILENAME} !-d
+              RewriteRule . /index.php [L]
+              </IfModule>
+              # END WordPress
+              HTACCESS
+              cat > /var/www/html/healthz.php <<'PHP'
+              <?php
+              // Lightweight ALB health check - PHP is running on this server (no database call).
+              header('Cache-Control: no-store');
+              echo 'OK';
+              PHP
+              cat > /etc/httpd/conf.d/nordvik.conf <<'CONF'
+              ServerTokens Prod
+              ServerSignature Off
+              TraceEnable Off
+              <Directory "/var/www/html">
+                  Options -Indexes +FollowSymLinks
+                  AllowOverride All
+                  Require all granted
+              </Directory>
+              # Never execute PHP from the upload folders
+              <DirectoryMatch "^/(var/www/html|mnt/efs)/wp-content/uploads">
+                  <FilesMatch "\.(php|phtml|phar)$">
+                      Require all denied
+                  </FilesMatch>
+              </DirectoryMatch>
+              <IfModule remoteip_module>
+                  RemoteIPHeader X-Forwarded-For
+                  RemoteIPInternalProxy ${VpcCidr}
+              </IfModule>
+              <IfModule headers_module>
+                  Header always set X-Content-Type-Options "nosniff"
+                  Header always set X-Frame-Options "SAMEORIGIN"
+                  Header always set Referrer-Policy "strict-origin-when-cross-origin"
+                  # Not indexed by search engines - also covers images and documents in uploads
+                  Header always set X-Robots-Tag "noindex, nofollow"
+              </IfModule>
+              CONF
+              cat > /etc/php.d/99-nordvik.ini <<'INI'
+              expose_php = Off
+              memory_limit = 256M
+              upload_max_filesize = 64M
+              post_max_size = 64M
+              max_execution_time = 60
+              INI
+              # t3.micro has 1 GiB RAM. Each WordPress PHP worker uses 60-90 MB, so 6 workers plus Apache,
+              # the CloudWatch agent and the OS fit without the kernel's OOM killer stopping services
+              # under load. Workers are recycled after 500 requests to release leaked memory.
+              # All values must be consistent (max_spare_servers may not exceed max_children).
+              sed -i -e 's/^pm.max_children = .*/pm.max_children = 6/' \
+                     -e 's/^pm.start_servers = .*/pm.start_servers = 2/' \
+                     -e 's/^pm.min_spare_servers = .*/pm.min_spare_servers = 1/' \
+                     -e 's/^pm.max_spare_servers = .*/pm.max_spare_servers = 3/' \
+                     -e 's/^;*pm.max_requests = .*/pm.max_requests = 500/' /etc/php-fpm.d/www.conf
+              grep -q '^pm.max_requests' /etc/php-fpm.d/www.conf || echo 'pm.max_requests = 500' >> /etc/php-fpm.d/www.conf
+              # Self-healing: systemd restarts Apache or PHP-FPM if they ever die
+              for svc in php-fpm httpd; do
+                mkdir -p "/etc/systemd/system/$svc.service.d"
+                printf '[Service]\nRestart=always\nRestartSec=5\n' > "/etc/systemd/system/$svc.service.d/restart.conf"
+              done
+              systemctl daemon-reload
+              php-fpm -t
+              httpd -t
+              systemctl enable --now php-fpm httpd
+
+              echo "== 7/8 Central monitoring (CloudWatch agent) and daily backup"
+              cat > /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json <<'CWA'
+              {
+                "agent": { "metrics_collection_interval": 60, "run_as_user": "root" },
+                "metrics": {
+                  "namespace": "CWAgent",
+                  "append_dimensions": { "AutoScalingGroupName": "${!aws:AutoScalingGroupName}", "InstanceId": "${!aws:InstanceId}" },
+                  "aggregation_dimensions": [["AutoScalingGroupName"]],
+                  "metrics_collected": {
+                    "mem": { "measurement": ["mem_used_percent", "mem_available_percent"] },
+                    "disk": { "measurement": ["used_percent"], "resources": ["/"], "drop_device": true,
+                              "ignore_file_system_types": ["nfs4", "tmpfs", "devtmpfs", "sysfs", "overlay"] }
+                  }
+                },
+                "logs": { "logs_collected": { "files": { "collect_list": [
+                  { "file_path": "/var/log/httpd/access_log", "log_group_name": "/__PROJECT__/web/httpd-access", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/httpd/error_log", "log_group_name": "/__PROJECT__/web/httpd-error", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/php-fpm/www-error.log", "log_group_name": "/__PROJECT__/web/php-error", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/nordvik-bootstrap.log", "log_group_name": "/__PROJECT__/web/bootstrap", "log_stream_name": "{instance_id}" },
+                  { "file_path": "/var/log/nordvik-backup.log", "log_group_name": "/__PROJECT__/web/backup", "log_stream_name": "{instance_id}" }
+                ] } } }
+              }
+              CWA
+              sed -i "s|__PROJECT__|$PROJECT|g" /opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+              /opt/aws/amazon-cloudwatch-agent/bin/amazon-cloudwatch-agent-ctl -a fetch-config -m ec2 -s \
+                -c file:/opt/aws/amazon-cloudwatch-agent/etc/amazon-cloudwatch-agent.json
+
+              mkdir -p /etc/nordvik
+              printf 'REGION=%s\nDB_HOST=%s\nDB_NAME=%s\nDB_SECRET_ARN=%s\nBACKUP_BUCKET=%s\n' \
+                "$REGION" "$DB_HOST" "$DB_NAME" "$DB_SECRET_ARN" "$BACKUP_BUCKET" > /etc/nordvik/backup.env
+              chmod 600 /etc/nordvik/backup.env
+              cat > /usr/local/bin/nordvik-backup.sh <<'BACKUP'
+              #!/bin/bash
+              # Daily backup of the WordPress database and shared files to S3 (kept 30 days by lifecycle rules).
+              # Runs on every web server; an EFS lock and a date marker make sure only one server does the work.
+              # The instance role can write but never delete - old versions are removed by S3 lifecycle only.
+              set -euo pipefail
+              exec >> /var/log/nordvik-backup.log 2>&1
+              source /etc/nordvik/backup.env
+              STATE=/mnt/efs/state
+              exec 9>"$STATE/backup.lock"
+              flock -n 9 || { echo "$(date -Is) backup already running on another server"; exit 0; }
+              TODAY=$(date -u +%F)
+              if [ "${!FORCE:-0}" != "1" ] && [ "$(cat "$STATE/last-backup" 2>/dev/null)" = "$TODAY" ]; then
+                echo "$(date -Is) backup for $TODAY already done"; exit 0
+              fi
+              STAMP=$(date -u +%Y%m%dT%H%M%SZ)
+              DB_JSON=$(aws secretsmanager get-secret-value --region "$REGION" --secret-id "$DB_SECRET_ARN" --query SecretString --output text)
+              DB_USER=$(jq -r .username <<<"$DB_JSON")
+              export MYSQL_PWD=$(jq -r .password <<<"$DB_JSON")
+              echo "$(date -Is) dumping database $DB_NAME"
+              mysqldump --ssl --single-transaction --quick --routines --triggers -h "$DB_HOST" -u "$DB_USER" "$DB_NAME" \
+                | gzip -6 | aws s3 cp - "s3://$BACKUP_BUCKET/db/$TODAY/$DB_NAME-$STAMP.sql.gz" --region "$REGION"
+              echo "$(date -Is) syncing wp-content"
+              aws s3 sync /mnt/efs/wp-content "s3://$BACKUP_BUCKET/files/wp-content/" --region "$REGION" --only-show-errors
+              printf '{"date":"%s","stamp":"%s","host":"%s"}\n' "$TODAY" "$STAMP" "$(hostname)" \
+                | aws s3 cp - "s3://$BACKUP_BUCKET/files/last-backup.json" --region "$REGION"
+              echo "$TODAY" > "$STATE/last-backup"
+              echo "$(date -Is) backup $STAMP completed"
+              BACKUP
+              chmod 750 /usr/local/bin/nordvik-backup.sh
+              cat > /etc/systemd/system/nordvik-backup.service <<'UNIT'
+              [Unit]
+              Description=Nordvik daily backup to S3
+              After=network-online.target remote-fs.target
+              [Service]
+              Type=oneshot
+              ExecStart=/usr/local/bin/nordvik-backup.sh
+              UNIT
+              cat > /etc/systemd/system/nordvik-backup.timer <<'UNIT'
+              [Unit]
+              Description=Run the Nordvik backup every night
+              [Timer]
+              OnCalendar=*-*-* 01:30:00 UTC
+              RandomizedDelaySec=900
+              [Install]
+              WantedBy=timers.target
+              UNIT
+              systemctl daemon-reload
+              systemctl enable --now nordvik-backup.timer
+
+              echo "== 8/8 Self test"
+              curl -fsS http://localhost/healthz.php
+              echo "Bootstrap finished"
+              signal 0
+            - EfsId:
+                Fn::ImportValue: !Sub ${ProjectName}-FileSystemId
+              DbHost:
+                Fn::ImportValue: !Sub ${ProjectName}-DbEndpoint
+              DbName:
+                Fn::ImportValue: !Sub ${ProjectName}-DbName
+              DbSecretArn:
+                Fn::ImportValue: !Sub ${ProjectName}-DbMasterSecretArn
+              WpSecretArn:
+                Fn::ImportValue: !Sub ${ProjectName}-WpAdminSecretArn
+              BackupBucket:
+                Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+              VpcCidr:
+                Fn::ImportValue: !Sub ${ProjectName}-VpcCidr
+              SiteUrl: !If
+                - HasDomain
+                - !If [HasCertificate, !Sub "https://${DomainName}", !Sub "http://${DomainName}"]
+                - !If [HasCertificate, !Sub "https://${LoadBalancer.DNSName}", !Sub "http://${LoadBalancer.DNSName}"]
+
+  # ===========================================================================
+  # Auto Scaling group - two AZs, replaced via rolling update when the template changes
+  # ===========================================================================
+  WebAutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    CreationPolicy:
+      ResourceSignal:
+        Count: !Ref MinSize
+        Timeout: PT20M
+    UpdatePolicy:
+      AutoScalingRollingUpdate:
+        MinInstancesInService: !Ref MinSize
+        MaxBatchSize: 1
+        PauseTime: PT20M
+        WaitOnResourceSignals: true
+        SuspendProcesses: [HealthCheck, ReplaceUnhealthy, AZRebalance, AlarmNotification, ScheduledActions]
+      AutoScalingScheduledAction:
+        IgnoreUnmodifiedGroupSizeProperties: true
+    DependsOn: [HttpdAccessLogGroup, HttpdErrorLogGroup, PhpErrorLogGroup, BootstrapLogGroup, BackupLogGroup]
+    Properties:
+      AutoScalingGroupName: !Sub ${ProjectName}-web-asg
+      VPCZoneIdentifier: !Split [",", !ImportValue { "Fn::Sub": "${ProjectName}-AppSubnetIds" }]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref WebLaunchTemplate
+        Version: !GetAtt WebLaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref MinSize
+      TargetGroupARNs: [!Ref WebTargetGroup]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 600
+      DefaultInstanceWarmup: 300
+      CapacityRebalance: false
+      MetricsCollection:
+        - Granularity: 1Minute
+          Metrics: [GroupInServiceInstances, GroupDesiredCapacity, GroupMinSize, GroupMaxSize]
+      NotificationConfigurations:
+        - TopicARN:
+            Fn::ImportValue: !Sub ${ProjectName}-OpsAlertTopicArn
+          NotificationTypes:
+            - autoscaling:EC2_INSTANCE_LAUNCH_ERROR
+            - autoscaling:EC2_INSTANCE_TERMINATE_ERROR
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName, PropagateAtLaunch: false }
+
+  CpuTargetTrackingPolicy:
+    Type: AWS::AutoScaling::ScalingPolicy
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      PolicyType: TargetTrackingScaling
+      TargetTrackingConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ASGAverageCPUUtilization
+        TargetValue: !Ref CpuTargetPercent
+
+  # Month-end (the 25th to the 2nd): pre-warm capacity before the tenants arrive
+  MonthEndScaleUp:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      Recurrence: "0 6 25 * *"
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref MonthEndMinSize
+      MaxSize: !Ref MaxSize
+
+  MonthEndScaleDown:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName: !Ref WebAutoScalingGroup
+      Recurrence: "0 23 2 * *"
+      TimeZone: Europe/Stockholm
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+
+  # ===========================================================================
+  # Automated patching - less manual server maintenance for IT operations
+  # ===========================================================================
+  WeeklyPatchAssociation:
+    Type: AWS::SSM::Association
+    Properties:
+      AssociationName: !Sub ${ProjectName}-web-weekly-patching
+      Name: AWS-RunPatchBaseline
+      ScheduleExpression: cron(0 3 ? * SUN *)
+      Parameters:
+        Operation: [Install]
+        RebootOption: [NoReboot]
+      Targets:
+        - Key: tag:PatchGroup
+          Values: [!Sub "${ProjectName}-web"]
+      MaxConcurrency: "1"
+      MaxErrors: "1"
+      ComplianceSeverity: HIGH
+
+Outputs:
+  PortalUrl:
+    Value: !If
+      - HasDomain
+      - !If [HasCertificate, !Sub "https://${DomainName}", !Sub "http://${DomainName}"]
+      - !If [HasCertificate, !Sub "https://${LoadBalancer.DNSName}", !Sub "http://${LoadBalancer.DNSName}"]
+    Export: { Name: !Sub "${ProjectName}-PortalUrl" }
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  LoadBalancerFullName:
+    Value: !GetAtt LoadBalancer.LoadBalancerFullName
+    Export: { Name: !Sub "${ProjectName}-AlbFullName" }
+  TargetGroupFullName:
+    Value: !GetAtt WebTargetGroup.TargetGroupFullName
+    Export: { Name: !Sub "${ProjectName}-TargetGroupFullName" }
+  AutoScalingGroupName:
+    Value: !Ref WebAutoScalingGroup
+    Export: { Name: !Sub "${ProjectName}-WebAsgName" }
+```
+
+### *__V49_06-monitoring.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 06 (central monitoring):
+  CloudWatch alarms for CPU, memory, disk and logs to the operations e-mail, a dashboard,
+  and two serverless checks - an external portal health check and a backup freshness check.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  CpuThreshold:
+    Type: Number
+    Default: 70
+  MemoryThreshold:
+    Type: Number
+    Default: 80
+    Description: >-
+      Memory used, in percent. The alarm uses the kernel's MemAvailable (mem_available_percent below
+      100 - this value), because mem_used_percent counts all page cache as free and stayed around 72 %
+      on a server that was in fact 89 % full during testing.
+  MemoryAvailableThreshold:
+    Type: Number
+    Default: 20
+    Description: Must be 100 - MemoryThreshold (CloudFormation cannot subtract).
+  DiskThreshold:
+    Type: Number
+    Default: 80
+  DbFreeStorageThresholdBytes:
+    Type: Number
+    Default: 4294967296
+    Description: 4 GiB free = 80 percent used of the initial 20 GiB.
+  DbFreeMemoryThresholdBytes:
+    Type: Number
+    Default: 67108864
+    Description: >-
+      64 MiB freeable memory. MariaDB on RDS reserves about 3/4 of the instance memory for the
+      InnoDB buffer pool, so a healthy db.t4g.micro (1 GiB) idles at about 170 MB freeable.
+      The first version used 200 MiB (20 percent), which is above that baseline and kept the
+      alarm in ALARM from the moment the database was created. 64 MiB only fires when the
+      database is genuinely short of memory.
+  HealthCheckRate:
+    Type: String
+    Default: rate(5 minutes)
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+
+Resources:
+  # ===========================================================================
+  # Web tier alarms (requirement: CPU > 70 % for 5 min, memory > 80 %, disk > 80 %)
+  # Statistic Maximum on the Auto Scaling group dimension = alarm if ANY server crosses the line
+  # ===========================================================================
+  WebCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-cpu-high
+      AlarmDescription: !Sub A web server has used more than ${CpuThreshold} percent CPU for 5 minutes
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: AutoScalingGroupName
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref CpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # Memory and disk come from the CloudWatch agent with per-instance dimensions. A Metrics Insights
+  # query takes the highest value across all servers in the group, so the alarm works no matter
+  # which instances exist right now (the ASG-only rollup metric proved unreliable in testing).
+  WebMemoryHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-memory-high
+      AlarmDescription: !Sub >-
+        A web server uses more than ${MemoryThreshold} percent memory
+        (less than ${MemoryAvailableThreshold} percent available according to the kernel)
+      Metrics:
+        - Id: memory
+          Expression: !Sub
+            - "SELECT MIN(mem_available_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'"
+            - Asg:
+                Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref MemoryAvailableThreshold
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  WebDiskHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-web-disk-high
+      AlarmDescription: !Sub The root disk of a web server is more than ${DiskThreshold} percent full
+      Metrics:
+        - Id: disk
+          Expression: !Sub
+            - "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'"
+            - Asg:
+                Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Period: 300
+          ReturnData: true
+      EvaluationPeriods: 1
+      Threshold: !Ref DiskThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Database alarms
+  # ===========================================================================
+  DbCpuHighAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-cpu-high
+      AlarmDescription: !Sub The database has used more than ${CpuThreshold} percent CPU for 5 minutes
+      Namespace: AWS/RDS
+      MetricName: CPUUtilization
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Average
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref CpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  DbStorageLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-disk-high
+      AlarmDescription: Database storage is more than 80 percent used
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: !Ref DbFreeStorageThresholdBytes
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  DbMemoryLowAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-db-memory-high
+      AlarmDescription: Database freeable memory below 64 MiB - the database is short of memory
+      Namespace: AWS/RDS
+      MetricName: FreeableMemory
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: !Ref DbFreeMemoryThresholdBytes
+      ComparisonOperator: LessThanThreshold
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Load balancer alarms
+  # ===========================================================================
+  AlbUnhealthyHostsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-alb-unhealthy-hosts
+      AlarmDescription: At least one web server fails the load balancer health check
+      Namespace: AWS/ApplicationELB
+      MetricName: UnHealthyHostCount
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+        - Name: TargetGroup
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-TargetGroupFullName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  AlbTarget5xxAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-alb-5xx-errors
+      AlarmDescription: More than 20 server errors (HTTP 5xx) from the web servers in 5 minutes
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 20
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Log based alarm - PHP fatal errors in the central log group
+  # ===========================================================================
+  PhpFatalMetricFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Sub /${ProjectName}/web/php-error
+      FilterPattern: '"PHP Fatal error"'
+      MetricTransformations:
+        - MetricNamespace: Nordvik/Portal
+          MetricName: PhpFatalErrors
+          MetricValue: "1"
+          DefaultValue: 0
+
+  PhpFatalAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-php-fatal-errors
+      AlarmDescription: PHP fatal errors were logged on the web servers
+      Namespace: Nordvik/Portal
+      MetricName: PhpFatalErrors
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Serverless check 1 - external health check of the portal (runs outside the VPC)
+  # ===========================================================================
+  HealthCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-portal-healthcheck
+      RetentionInDays: !Ref LogRetentionDays
+
+  HealthCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-healthcheck-lambda-role
+      Description: Portal health check - publish custom metrics and write its own logs only
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: metrics-and-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/Portal
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${HealthCheckLogGroup.Arn}
+
+  HealthCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: HealthCheckLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-portal-healthcheck
+      Description: Checks the portal from the internet and verifies that wp-admin is blocked for non-office networks
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 30
+      Role: !GetAtt HealthCheckRole.Arn
+      Environment:
+        Variables:
+          PORTAL_URL:
+            Fn::ImportValue: !Sub ${ProjectName}-PortalUrl
+          METRIC_NAMESPACE: Nordvik/Portal
+      Code:
+        ZipFile: |
+          """External synthetic health check for the Nordvik tenant portal.
+
+          Publishes to CloudWatch (namespace Nordvik/Portal):
+            PortalAvailable  - 1 if the start page answers HTTP 200, otherwise 0
+            ResponseTimeMs   - response time for the start page
+            AdminLockdownOk  - 1 if /wp-admin/ is blocked (HTTP 403) from a non-office network
+          """
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+
+          import boto3
+
+          cloudwatch = boto3.client("cloudwatch")
+          URL = os.environ["PORTAL_URL"].rstrip("/")
+          NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Nordvik/Portal")
+
+
+          def fetch(url):
+              request = urllib.request.Request(url, headers={"User-Agent": "nordvik-healthcheck/1.0"})
+              start = time.monotonic()
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      response.read()
+                      status = response.status
+              except urllib.error.HTTPError as error:
+                  status = error.code
+              except Exception as error:  # timeout, DNS, connection refused
+                  print(f"Request to {url} failed: {error}")
+                  status = 0
+              return status, round((time.monotonic() - start) * 1000)
+
+
+          def handler(event, context):
+              home_status, home_ms = fetch(URL + "/")
+              admin_status, _ = fetch(URL + "/wp-admin/")
+              available = 1 if home_status == 200 else 0
+              lockdown_ok = 1 if admin_status == 403 else 0
+              cloudwatch.put_metric_data(
+                  Namespace=NAMESPACE,
+                  MetricData=[
+                      {"MetricName": "PortalAvailable", "Value": available, "Unit": "Count"},
+                      {"MetricName": "ResponseTimeMs", "Value": home_ms, "Unit": "Milliseconds"},
+                      {"MetricName": "AdminLockdownOk", "Value": lockdown_ok, "Unit": "Count"},
+                  ],
+              )
+              result = {"home": home_status, "ms": home_ms, "wp_admin": admin_status}
+              print(result)
+              return result
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  HealthCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-portal-healthcheck-schedule
+      ScheduleExpression: !Ref HealthCheckRate
+      State: ENABLED
+      Targets:
+        - Id: healthcheck
+          Arn: !GetAtt HealthCheckFunction.Arn
+
+  HealthCheckInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref HealthCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt HealthCheckSchedule.Arn
+
+  PortalDownAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-portal-unavailable
+      AlarmDescription: The portal start page did not answer HTTP 200 from the internet in two checks in a row
+      Namespace: Nordvik/Portal
+      MetricName: PortalAvailable
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  AdminExposedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-admin-exposed
+      AlarmDescription: wp-admin was reachable from a network outside the admin CIDR - check the ALB listener rules
+      Namespace: Nordvik/Portal
+      MetricName: AdminLockdownOk
+      Statistic: Minimum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Serverless check 2 - backup freshness (did last night's backup reach S3?)
+  # ===========================================================================
+  BackupCheckLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${ProjectName}-backup-check
+      RetentionInDays: !Ref LogRetentionDays
+
+  BackupCheckRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-backupcheck-lambda-role
+      Description: Backup check - list the backup bucket (no read of contents), publish metrics, write own logs
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: list-backups-metrics-logs
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource:
+                  Fn::ImportValue: !Sub ${ProjectName}-BackupBucketArn
+              - Effect: Allow
+                Action: cloudwatch:PutMetricData
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    cloudwatch:namespace: Nordvik/Portal
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !Sub ${BackupCheckLogGroup.Arn}
+
+  BackupCheckFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BackupCheckLogGroup
+    Properties:
+      FunctionName: !Sub ${ProjectName}-backup-check
+      Description: Publishes the age in hours of the newest database dump and file sync in the backup bucket
+      Runtime: python3.12
+      Architectures: [arm64]
+      Handler: index.handler
+      MemorySize: 128
+      Timeout: 60
+      Role: !GetAtt BackupCheckRole.Arn
+      Environment:
+        Variables:
+          BACKUP_BUCKET:
+            Fn::ImportValue: !Sub ${ProjectName}-BackupBucketName
+          METRIC_NAMESPACE: Nordvik/Portal
+      Code:
+        ZipFile: |
+          """Backup freshness check for the Nordvik tenant portal.
+
+          Lists (never reads) the backup bucket and publishes:
+            DbBackupAgeHours    - age of the newest object under db/
+            FileBackupAgeHours  - age of files/last-backup.json (written after each file sync)
+          9999 means that no backup was found.
+          """
+          import datetime
+          import os
+
+          import boto3
+
+          s3 = boto3.client("s3")
+          cloudwatch = boto3.client("cloudwatch")
+          BUCKET = os.environ["BACKUP_BUCKET"]
+          NAMESPACE = os.environ.get("METRIC_NAMESPACE", "Nordvik/Portal")
+
+
+          def newest(prefix):
+              latest = None
+              for page in s3.get_paginator("list_objects_v2").paginate(Bucket=BUCKET, Prefix=prefix):
+                  for item in page.get("Contents", []):
+                      if latest is None or item["LastModified"] > latest:
+                          latest = item["LastModified"]
+              return latest
+
+
+          def age_hours(timestamp):
+              if timestamp is None:
+                  return 9999.0
+              now = datetime.datetime.now(datetime.timezone.utc)
+              return round((now - timestamp).total_seconds() / 3600, 2)
+
+
+          def handler(event, context):
+              db_age = age_hours(newest("db/"))
+              files_age = age_hours(newest("files/last-backup.json"))
+              cloudwatch.put_metric_data(
+                  Namespace=NAMESPACE,
+                  MetricData=[
+                      {"MetricName": "DbBackupAgeHours", "Value": db_age, "Unit": "None"},
+                      {"MetricName": "FileBackupAgeHours", "Value": files_age, "Unit": "None"},
+                  ],
+              )
+              result = {"db_backup_age_hours": db_age, "file_backup_age_hours": files_age}
+              print(result)
+              return result
+      Tags:
+        - { Key: Project, Value: !Ref ProjectName }
+
+  BackupCheckSchedule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub ${ProjectName}-backup-check-schedule
+      ScheduleExpression: rate(1 hour)
+      State: ENABLED
+      Targets:
+        - Id: backupcheck
+          Arn: !GetAtt BackupCheckFunction.Arn
+
+  BackupCheckInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackupCheckFunction
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt BackupCheckSchedule.Arn
+
+  BackupStaleAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${ProjectName}-backup-stale
+      AlarmDescription: No database backup has reached S3 in the last 26 hours
+      Namespace: Nordvik/Portal
+      MetricName: DbBackupAgeHours
+      Statistic: Maximum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 26
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+      OKActions: [!ImportValue { "Fn::Sub": "${ProjectName}-OpsAlertTopicArn" }]
+
+  # ===========================================================================
+  # Dashboard - one place for IT operations and the consultant
+  # A graph widget can only hold one Metrics Insights (SELECT) query, so memory
+  # and disk have one widget each.
+  # ===========================================================================
+  Dashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub ${ProjectName}-operations
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              { "type": "text", "x": 0, "y": 0, "width": 24, "height": 1,
+                "properties": { "markdown": "## Nordvik tenant portal - operations overview (${AWS::Region})" } },
+              { "type": "metric", "x": 0, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Web CPU % (max per group)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
+                  "metrics": [["AWS/EC2", "CPUUtilization", "AutoScalingGroupName", "${Asg}"]],
+                  "annotations": { "horizontal": [{ "value": ${CpuThreshold}, "label": "Alarm" }] } } },
+              { "type": "metric", "x": 8, "y": 1, "width": 4, "height": 6,
+                "properties": { "title": "Web memory available % (lowest)", "region": "${AWS::Region}", "stat": "Minimum", "period": 300,
+                  "metrics": [[{ "expression": "SELECT MIN(mem_available_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}'", "label": "Memory available %", "id": "mem" }]],
+                  "yAxis": { "left": { "min": 0, "max": 100 } },
+                  "annotations": { "horizontal": [{ "value": ${MemoryAvailableThreshold}, "label": "Alarm (below)" }] } } },
+              { "type": "metric", "x": 12, "y": 1, "width": 4, "height": 6,
+                "properties": { "title": "Web disk used % (highest)", "region": "${AWS::Region}", "stat": "Maximum", "period": 300,
+                  "metrics": [[{ "expression": "SELECT MAX(disk_used_percent) FROM CWAgent WHERE AutoScalingGroupName = '${Asg}' AND path = '/'", "label": "Disk used %", "id": "disk" }]],
+                  "yAxis": { "left": { "min": 0, "max": 100 } },
+                  "annotations": { "horizontal": [{ "value": ${DiskThreshold}, "label": "Alarm (above)" }] } } },
+              { "type": "metric", "x": 16, "y": 1, "width": 8, "height": 6,
+                "properties": { "title": "Servers in service", "region": "${AWS::Region}", "stat": "Average", "period": 60,
+                  "metrics": [["AWS/AutoScaling", "GroupInServiceInstances", "AutoScalingGroupName", "${Asg}"],
+                              ["AWS/ApplicationELB", "HealthyHostCount", "TargetGroup", "${Tg}", "LoadBalancer", "${Alb}"]] } },
+              { "type": "metric", "x": 0, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Requests and 5xx", "region": "${AWS::Region}", "stat": "Sum", "period": 300,
+                  "metrics": [["AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${Alb}"],
+                              ["AWS/ApplicationELB", "HTTPCode_Target_5XX_Count", "LoadBalancer", "${Alb}"]] } },
+              { "type": "metric", "x": 8, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "Database CPU %", "region": "${AWS::Region}", "stat": "Average", "period": 300,
+                  "metrics": [["AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${Db}"]] } },
+              { "type": "metric", "x": 16, "y": 7, "width": 8, "height": 6,
+                "properties": { "title": "External health check", "region": "${AWS::Region}", "period": 300,
+                  "metrics": [["Nordvik/Portal", "PortalAvailable", { "stat": "Minimum" }],
+                              ["Nordvik/Portal", "ResponseTimeMs", { "stat": "Average", "yAxis": "right" }]] } },
+              { "type": "alarm", "x": 0, "y": 13, "width": 24, "height": 4,
+                "properties": { "title": "Alarms", "alarms": [
+                  "${WebCpuHighAlarm.Arn}", "${WebMemoryHighAlarm.Arn}", "${WebDiskHighAlarm.Arn}",
+                  "${DbCpuHighAlarm.Arn}", "${DbStorageLowAlarm.Arn}", "${DbMemoryLowAlarm.Arn}",
+                  "${AlbUnhealthyHostsAlarm.Arn}", "${PortalDownAlarm.Arn}", "${AdminExposedAlarm.Arn}",
+                  "${BackupStaleAlarm.Arn}", "${PhpFatalAlarm.Arn}" ] } },
+              { "type": "log", "x": 0, "y": 17, "width": 24, "height": 6,
+                "properties": { "title": "Latest web server errors", "region": "${AWS::Region}",
+                  "query": "SOURCE '/${ProjectName}/web/httpd-error' | SOURCE '/${ProjectName}/web/php-error' | fields @timestamp, @logStream, @message | sort @timestamp desc | limit 50" } }
+            ]
+          }
+        - Asg:
+            Fn::ImportValue: !Sub ${ProjectName}-WebAsgName
+          Alb:
+            Fn::ImportValue: !Sub ${ProjectName}-AlbFullName
+          Tg:
+            Fn::ImportValue: !Sub ${ProjectName}-TargetGroupFullName
+          Db:
+            Fn::ImportValue: !Sub ${ProjectName}-DbInstanceId
+
+Outputs:
+  DashboardUrl:
+    Value: !Sub https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ProjectName}-operations
+  HealthCheckFunctionName:
+    Value: !Ref HealthCheckFunction
+  BackupCheckFunctionName:
+    Value: !Ref BackupCheckFunction
+```
+
+### *__V49_07-github-oidc.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 07 (CI/CD identity, optional):
+  lets GitHub Actions in the Nordvik repository deploy the CloudFormation stacks through OpenID Connect,
+  so no long-lived AWS access keys are stored in GitHub.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+  GitHubOwner:
+    Type: String
+    Default: 03timnor
+    Description: GitHub user or organisation that owns the repository.
+  GitHubRepo:
+    Type: String
+    Default: AWS_MOV25
+    Description: Repository name (without owner).
+  GitHubOwnerId:
+    Type: String
+    Default: "318544287"
+    AllowedPattern: "^$|^[0-9]+$"
+    Description: >-
+      Numeric GitHub ID of the owner. GitHub puts it in the token subject
+      (repo:OWNER@OWNER_ID/REPO@REPO_ID:...). Pinning the IDs means a deleted and re-created
+      repository with the same name can never use this role. Empty = name-only subject.
+  GitHubRepoId:
+    Type: String
+    Default: "1418507376"
+    AllowedPattern: "^$|^[0-9]+$"
+    Description: Numeric GitHub ID of the repository (see GitHubOwnerId).
+  CreateOidcProvider:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: false if the account already has the token.actions.githubusercontent.com provider.
+
+Conditions:
+  CreateProvider: !Equals [!Ref CreateOidcProvider, "true"]
+  UseImmutableIds: !And
+    - !Not [!Equals [!Ref GitHubOwnerId, ""]]
+    - !Not [!Equals [!Ref GitHubRepoId, ""]]
+
+Resources:
+  GitHubOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+      ThumbprintList:
+        - 6938fd4d98bab03faadb97b34396831e3780aea1
+        - 1c58a3a8518e8759bf075b76b750d4f2df264fcd
+
+  GitHubDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub ${ProjectName}-github-deploy-role
+      Description: GitHub Actions - deploy the Nordvik CloudFormation stacks from the main branch / production environment only
+      MaxSessionDuration: 7200   # a full deploy (RDS Multi-AZ) or destroy can take 40+ minutes
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubOidcProvider
+                - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # Only the main branch or the protected "production" environment of this exact repository
+                token.actions.githubusercontent.com:sub: !If
+                  - UseImmutableIds
+                  - - !Sub repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:ref:refs/heads/main
+                    - !Sub repo:${GitHubOwner}@${GitHubOwnerId}/${GitHubRepo}@${GitHubRepoId}:environment:production
+                  - - !Sub repo:${GitHubOwner}/${GitHubRepo}:ref:refs/heads/main
+                    - !Sub repo:${GitHubOwner}/${GitHubRepo}:environment:production
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/PowerUserAccess
+      Policies:
+        - PolicyName: manage-nordvik-iam-for-stacks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ProjectIamResourcesOnly
+                Effect: Allow
+                Action: iam:*
+                Resource:
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:instance-profile/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-*
+                  - !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:group/${ProjectName}-*
+              - Sid: ReadIam
+                Effect: Allow
+                Action: [iam:Get*, iam:List*, iam:SimulatePrincipalPolicy, iam:CreateServiceLinkedRole]
+                Resource: "*"
+              - Sid: CannotChangeItsOwnTrust
+                Effect: Deny
+                Action: [iam:UpdateAssumeRolePolicy, iam:DeleteRole, iam:PutRolePolicy, iam:AttachRolePolicy]
+                Resource: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-github-deploy-role
+              - Sid: DeployOnlyInSweden
+                Effect: Deny
+                NotAction: [iam:*, sts:*, budgets:*, cloudfront:*, route53:*, wafv2:*, acm:*, s3:ListAllMyBuckets]
+                # The account-wide budget stack (V49_08) is the only thing allowed in us-east-1
+                NotResource:
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:stack/${ProjectName}-budget/*
+                  - !Sub arn:${AWS::Partition}:cloudformation:us-east-1:${AWS::AccountId}:changeSet/*
+                Condition:
+                  StringNotEquals:
+                    aws:RequestedRegion: eu-north-1
+
+Outputs:
+  GitHubDeployRoleArn:
+    Description: Save as the repository variable AWS_DEPLOY_ROLE_ARN in GitHub
+    Value: !GetAtt GitHubDeployRole.Arn
+```
+
+### *__V49_08-budget.yaml__*
+
+```yaml
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Nordvik Fastigheter AB - tenant portal. Stack 08 (cost control):
+  monthly cost budget with e-mail alerts (requirement - max 120 USD/month).
+  AWS Budgets is a global, account-wide service and its CloudFormation resource is only
+  available in us-east-1, so this stack is deployed there. It stores no Nordvik data.
+
+Metadata:
+  cfn-lint:
+    config:
+      regions: [us-east-1]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: nordvik
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+  AlertEmail:
+    Type: String
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Operations e-mail that receives the budget alerts.
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 120
+    MinValue: 1
+    Description: Maximum monthly operating cost in USD.
+
+Resources:
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${ProjectName}-monthly-budget
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 50
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref AlertEmail }
+
+Outputs:
+  BudgetName:
+    Value: !Ref MonthlyBudget
+```
+
+### *__V49_lib.sh__*
+
+```bash
+#!/usr/bin/env bash
+# shellcheck disable=SC2034  # variables here are used by the scripts that source this file
+# Shared helpers for the Nordvik deployment scripts. Sourced, not executed.
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+INFRA_DIR="$ROOT_DIR/infra"
+CONFIG_FILE="${CONFIG_FILE:-$ROOT_DIR/config/nordvik.env}"
+
+# Load settings: config file first, then environment variables win (used by GitHub Actions)
+if [[ -f "$CONFIG_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$CONFIG_FILE"
+  set +a
+fi
+
+AWS_REGION="${AWS_REGION:-eu-north-1}"
+PROJECT="${PROJECT:-nordvik}"
+BUCKET_SUFFIX="${BUCKET_SUFFIX:-03timnor-01}"
+MONTHLY_BUDGET_USD="${MONTHLY_BUDGET_USD:-120}"
+ENABLE_CLOUDTRAIL="${ENABLE_CLOUDTRAIL:-true}"
+INSTANCE_TYPE="${INSTANCE_TYPE:-t3.micro}"
+MIN_SIZE="${MIN_SIZE:-2}"
+MAX_SIZE="${MAX_SIZE:-6}"
+MONTH_END_MIN_SIZE="${MONTH_END_MIN_SIZE:-4}"
+WORDPRESS_VERSION="${WORDPRESS_VERSION:-latest}"
+DB_MULTI_AZ="${DB_MULTI_AZ:-true}"
+DB_INSTANCE_CLASS="${DB_INSTANCE_CLASS:-db.t4g.micro}"
+DB_BACKUP_RETENTION_DAYS="${DB_BACKUP_RETENTION_DAYS:-1}"
+NAT_TYPE="${NAT_TYPE:-Instance}"
+NAT_INSTANCE_TYPE="${NAT_INSTANCE_TYPE:-t4g.micro}"
+ENABLE_WAF="${ENABLE_WAF:-false}"
+REQUIRE_MFA="${REQUIRE_MFA:-true}"
+CERTIFICATE_ARN="${CERTIFICATE_ARN:-}"
+DOMAIN_NAME="${DOMAIN_NAME:-}"
+CONSULTANT_ACCOUNT_ID="${CONSULTANT_ACCOUNT_ID:-}"
+CONSULTANT_EXTERNAL_ID="${CONSULTANT_EXTERNAL_ID:-}"
+GITHUB_OWNER="${GITHUB_OWNER:-03timnor}"
+GITHUB_REPO="${GITHUB_REPO:-AWS_MOV25}"
+GITHUB_OWNER_ID="${GITHUB_OWNER_ID:-318544287}"
+GITHUB_REPO_ID="${GITHUB_REPO_ID:-1418507376}"
+CREATE_OIDC_PROVIDER="${CREATE_OIDC_PROVIDER:-true}"
+export AWS_REGION AWS_DEFAULT_REGION="$AWS_REGION"
+
+# Stack order matters: later stacks import outputs from earlier ones
+# budget is account-wide and lives in us-east-1 (the only region with AWS::Budgets::Budget)
+STACK_ORDER=(budget foundation network security data iam app monitoring)
+BUDGET_REGION=us-east-1
+
+template_for() {
+  case "$1" in
+    foundation) echo V49_00-foundation.yaml ;;
+    network)    echo V49_01-network.yaml ;;
+    security)   echo V49_02-security.yaml ;;
+    data)       echo V49_03-data.yaml ;;
+    iam)        echo V49_04-iam.yaml ;;
+    app)        echo V49_05-app.yaml ;;
+    monitoring) echo V49_06-monitoring.yaml ;;
+    github)     echo V49_07-github-oidc.yaml ;;
+    budget)     echo V49_08-budget.yaml ;;
+    *) return 1 ;;
+  esac
+}
+
+info()  { printf '\033[1;34m[INFO]\033[0m %s\n' "$*"; }
+ok()    { printf '\033[1;32m[ OK ]\033[0m %s\n' "$*"; }
+warn()  { printf '\033[1;33m[WARN]\033[0m %s\n' "$*"; }
+fail()  { printf '\033[1;31m[FAIL]\033[0m %s\n' "$*"; }
+die()   { fail "$*"; exit 1; }
+
+stack_name() { echo "$PROJECT-$1"; }
+
+# Region each stack is deployed to
+region_for() { if [[ "$1" == "budget" ]]; then echo "$BUDGET_REGION"; else echo "$AWS_REGION"; fi; }
+
+# stack_output <stack-key> <OutputKey>
+stack_output() {
+  aws cloudformation describe-stacks --stack-name "$(stack_name "$1")" \
+    --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue | [0]" --output text 2>/dev/null
+}
+
+# Detect the caller's public IP for the lab admin CIDR
+detect_admin_cidr() {
+  local ip
+  ip="$(curl -fsS --max-time 10 https://checkip.amazonaws.com | tr -d '[:space:]')" || return 1
+  [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+  echo "$ip/32"
+}
+
+resolve_admin_cidr() {
+  if [[ -z "${ADMIN_CIDR:-}" ]]; then
+    ADMIN_CIDR="$(detect_admin_cidr)" || die "Could not detect your public IP - set ADMIN_CIDR in $CONFIG_FILE"
+    info "ADMIN_CIDR not set - using your current public IP: $ADMIN_CIDR"
+  fi
+  export ADMIN_CIDR
+}
+
+require_cli() {
+  command -v aws >/dev/null || die "AWS CLI v2 is required"
+  aws sts get-caller-identity >/dev/null 2>&1 || die "No valid AWS credentials (run aws configure / aws sso login)"
+}
+
+# Web server instance IDs that are InService in the Auto Scaling group
+web_instance_ids() {
+  aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$PROJECT-web-asg" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text
+}
+
+# Web servers that are healthy behind the load balancer. Auto Scaling reports a server as InService as soon
+# as it starts, before the bootstrap has finished; a healthy target has finished it (EFS mounted, WordPress up).
+# Tests that run commands on a server use this, so they never pick a half-built one.
+healthy_instance_ids() {
+  local tg
+  tg="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  aws elbv2 describe-target-health --target-group-arn "$tg" \
+    --query "TargetHealthDescriptions[?TargetHealth.State=='healthy'].Target.Id" --output text
+}
+
+# run_on_instance <instance-id> <shell script> - runs via SSM Run Command and prints the output.
+# The script is base64-encoded so quotes, pipes and $ survive the trip unchanged.
+run_on_instance() {
+  local id="$1" encoded command_id status=Pending
+  encoded="$(printf '%s\n' "$2" | base64 | tr -d '\n')"
+  command_id="$(aws ssm send-command --instance-ids "$id" --document-name AWS-RunShellScript \
+    --comment "nordvik script" --parameters "commands=[\"echo $encoded | base64 -d | bash\"]" \
+    --query Command.CommandId --output text)"
+  for _ in $(seq 1 60); do
+    sleep 5
+    status="$(aws ssm get-command-invocation --command-id "$command_id" --instance-id "$id" \
+      --query Status --output text 2>/dev/null || echo Pending)"
+    case "$status" in Success|Failed|Cancelled|TimedOut) break ;; esac
+  done
+  aws ssm get-command-invocation --command-id "$command_id" --instance-id "$id" \
+    --query '[StandardOutputContent, StandardErrorContent]' --output text
+  [[ "$status" == "Success" ]]
+}
+```
+
+### *__V49_deploy.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Deploys (creates or updates) the Nordvik tenant portal from the CloudFormation templates in infra/.
+#
+# Usage:
+#   scripts/V49_deploy.sh                 # all stacks in dependency order (08 budget, then 00 -> 06)
+#   scripts/V49_deploy.sh app monitoring  # only the named stacks
+#   scripts/V49_deploy.sh github          # optional GitHub Actions OIDC role (stack 07)
+#
+# Settings come from config/nordvik.env (see config/nordvik.env.example) or environment variables.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+
+require_cli
+[[ -n "${ALERT_EMAIL:-}" && "$ALERT_EMAIL" != "you@example.com" ]] || die "Set ALERT_EMAIL in $CONFIG_FILE"
+resolve_admin_cidr
+
+# Parameters for each stack - only what differs from the template defaults
+stack_parameters() {
+  case "$1" in
+    foundation)
+      echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL BucketSuffix=$BUCKET_SUFFIX EnableCloudTrail=$ENABLE_CLOUDTRAIL" ;;
+    budget)
+      echo "ProjectName=$PROJECT AlertEmail=$ALERT_EMAIL MonthlyBudgetUsd=$MONTHLY_BUDGET_USD" ;;
+    network)
+      echo "ProjectName=$PROJECT NatType=$NAT_TYPE NatInstanceType=$NAT_INSTANCE_TYPE" ;;
+    security)
+      echo "ProjectName=$PROJECT" ;;
+    data)
+      echo "ProjectName=$PROJECT BucketSuffix=$BUCKET_SUFFIX DbMultiAZ=$DB_MULTI_AZ DbInstanceClass=$DB_INSTANCE_CLASS" \
+           "DbBackupRetentionDays=$DB_BACKUP_RETENTION_DAYS" ;;
+    iam)
+      echo "ProjectName=$PROJECT AdminCidr=$ADMIN_CIDR RequireMfa=$REQUIRE_MFA ConsultantAccountId=$CONSULTANT_ACCOUNT_ID" \
+           "ConsultantExternalId=$CONSULTANT_EXTERNAL_ID" ;;
+    app)
+      echo "ProjectName=$PROJECT AdminCidr=$ADMIN_CIDR AlertEmail=$ALERT_EMAIL InstanceType=$INSTANCE_TYPE" \
+           "MinSize=$MIN_SIZE MaxSize=$MAX_SIZE MonthEndMinSize=$MONTH_END_MIN_SIZE" \
+           "WordPressVersion=$WORDPRESS_VERSION EnableWaf=$ENABLE_WAF" \
+           "CertificateArn=$CERTIFICATE_ARN DomainName=$DOMAIN_NAME" ;;
+    monitoring)
+      # Passed explicitly: "cloudformation deploy" keeps a stack's previous parameter values,
+      # so a changed template default alone would never reach an existing stack.
+      echo "ProjectName=$PROJECT DbFreeMemoryThresholdBytes=${DB_FREE_MEMORY_THRESHOLD_BYTES:-67108864}" ;;
+    github)
+      echo "ProjectName=$PROJECT GitHubOwner=$GITHUB_OWNER GitHubRepo=$GITHUB_REPO CreateOidcProvider=$CREATE_OIDC_PROVIDER" \
+           "GitHubOwnerId=$GITHUB_OWNER_ID GitHubRepoId=$GITHUB_REPO_ID" ;;
+  esac
+}
+
+deploy_stack() {
+  local key="$1" template name
+  template="$INFRA_DIR/$(template_for "$key")" || die "Unknown stack: $key"
+  name="$(stack_name "$key")"
+  info "Deploying $name ($(basename "$template")) in $(region_for "$key")"
+
+  # A stack whose first creation failed is stuck in ROLLBACK_COMPLETE and cannot be updated - remove it first
+  local status
+  status="$(aws cloudformation describe-stacks --region "$(region_for "$key")" --stack-name "$name" \
+    --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)"
+  if [[ "$status" == "ROLLBACK_COMPLETE" ]]; then
+    warn "$name is in ROLLBACK_COMPLETE after a failed first create - deleting it before retrying"
+    aws cloudformation delete-stack --region "$(region_for "$key")" --stack-name "$name"
+    aws cloudformation wait stack-delete-complete --region "$(region_for "$key")" --stack-name "$name"
+  fi
+
+  # The backup bucket has DeletionPolicy Retain, so a failed first create of the data stack leaves it
+  # behind and the next attempt fails with "already exists". Remove it only if it is empty.
+  if [[ "$key" == "data" && ( -z "$status" || "$status" == "ROLLBACK_COMPLETE" ) ]]; then
+    local bucket="$PROJECT-backup-$BUCKET_SUFFIX" objects
+    if aws s3api head-bucket --bucket "$bucket" >/dev/null 2>&1; then
+      objects="$(aws s3api list-object-versions --bucket "$bucket" --no-paginate --max-keys 1 \
+        --query 'length(not_null(Versions, `[]`))' --output text 2>/dev/null || echo 1)"
+      if [[ "$objects" == "0" ]]; then
+        warn "Removing empty bucket $bucket left behind by an earlier failed attempt"
+        aws s3api delete-bucket --bucket "$bucket"
+      else
+        die "Bucket $bucket already exists and is not empty - change BUCKET_SUFFIX or empty it first"
+      fi
+    fi
+  fi
+
+  # shellcheck disable=SC2046
+  aws cloudformation deploy \
+    --region "$(region_for "$key")" \
+    --stack-name "$name" \
+    --template-file "$template" \
+    --capabilities CAPABILITY_NAMED_IAM \
+    --no-fail-on-empty-changeset \
+    --parameter-overrides $(stack_parameters "$key") \
+    --tags Project="$PROJECT" Company="Nordvik Fastigheter AB" Owner=03timnor ManagedBy=CloudFormation Stack="$key"
+  ok "$name is up to date"
+}
+
+if [[ $# -gt 0 ]]; then
+  STACKS=("$@")
+else
+  STACKS=("${STACK_ORDER[@]}")
+fi
+
+info "Region: $AWS_REGION   Project: $PROJECT   Admin network: $ADMIN_CIDR"
+for key in "${STACKS[@]}"; do
+  deploy_stack "$key"
+done
+
+echo
+ok "Deployment finished"
+PORTAL_URL="$(stack_output app PortalUrl || true)"
+[[ -n "$PORTAL_URL" && "$PORTAL_URL" != "None" ]] && info "Portal:     $PORTAL_URL"
+DASHBOARD="$(stack_output monitoring DashboardUrl || true)"
+[[ -n "$DASHBOARD" && "$DASHBOARD" != "None" ]] && info "Dashboard:  $DASHBOARD"
+info "Remember to confirm the SNS subscription e-mail sent to $ALERT_EMAIL"
+info "Verify the environment with: scripts/V49_verify.sh"
+```
+
+### *__V49_validate.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Static checks before deploying: cfn-lint (if installed), CloudFormation syntax validation
+# against the AWS API, and shellcheck for the scripts. Used locally and by GitHub Actions.
+#
+# Usage: scripts/V49_validate.sh [--offline]   (--offline skips the AWS API validation)
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+
+OFFLINE=false
+[[ "${1:-}" == "--offline" ]] && OFFLINE=true
+ERRORS=0
+
+if command -v cfn-lint >/dev/null; then
+  info "cfn-lint"
+  # The budget template targets us-east-1 (see V49_08-budget.yaml); everything else eu-north-1
+  mapfile -t REGIONAL < <(find "$INFRA_DIR" -name '*.yaml' ! -name 'V49_08-budget.yaml' | sort)
+  if cfn-lint --regions "$AWS_REGION" -- "${REGIONAL[@]}" \
+     && cfn-lint --regions "$BUDGET_REGION" -- "$INFRA_DIR/V49_08-budget.yaml"; then
+    ok "cfn-lint passed"
+  else
+    ERRORS=$((ERRORS + 1))
+  fi
+else
+  warn "cfn-lint not installed (pip install cfn-lint) - skipped"
+fi
+
+if [[ "$OFFLINE" == "false" ]]; then
+  for template in "$INFRA_DIR"/*.yaml; do
+    if aws cloudformation validate-template --region "$AWS_REGION" --template-body "file://$template" >/dev/null; then
+      ok "valid: $(basename "$template")"
+    else
+      fail "invalid: $(basename "$template")"; ERRORS=$((ERRORS + 1))
+    fi
+  done
+fi
+
+if command -v shellcheck >/dev/null; then
+  info "shellcheck"
+  # -x/-P follow "source" of V49_lib.sh; info/style notes are shown but do not fail the build
+  if shellcheck -x -P SCRIPTDIR --severity=warning "$ROOT_DIR"/scripts/*.sh; then
+    ok "shellcheck passed"
+  else
+    ERRORS=$((ERRORS + 1))
+  fi
+else
+  warn "shellcheck not installed - skipped"
+fi
+
+for script in "$ROOT_DIR"/scripts/*.sh; do
+  bash -n "$script" || { fail "syntax error in $script"; ERRORS=$((ERRORS + 1)); }
+done
+
+if [[ "$ERRORS" -eq 0 ]]; then
+  ok "All validations passed"
+else
+  die "$ERRORS validation step(s) failed"
+fi
+```
+
+### *__V49_verify.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Verifies the deployed Nordvik environment against the requirements and writes a Markdown report
+# (docs/verification-<date>.md) that can be used directly in the documentation.
+#
+# Usage: scripts/V49_verify.sh [--skip-instance-tests]
+set -uo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+SKIP_INSTANCE_TESTS=false
+[[ "${1:-}" == "--skip-instance-tests" ]] && SKIP_INSTANCE_TESTS=true
+
+REPORT_DIR="$ROOT_DIR/docs"
+REPORT="$REPORT_DIR/verification-$(date +%Y-%m-%d).md"
+ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+# In GitHub Actions (public repository) the account ID is redacted from the report
+SHOWN_ACCOUNT="$ACCOUNT_ID"; RUN_BY="local"
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then SHOWN_ACCOUNT="(redacted)"; RUN_BY="GitHub Actions"; fi
+mkdir -p "$REPORT_DIR"
+PASS=0; FAILED=0
+
+{
+  echo "# Verification report - Nordvik tenant portal"
+  echo
+  echo "Run: $(date '+%Y-%m-%d %H:%M %Z')  |  Region: $AWS_REGION  |  Account: $SHOWN_ACCOUNT  |  Run by: $RUN_BY"
+  echo
+  echo "| Part | Check | Result | Details |"
+  echo "|---|---|---|---|"
+} > "$REPORT"
+
+# check <part> <description> <command...> - the command must exit 0 to pass; its stdout becomes the detail
+check() {
+  local part="$1" desc="$2" out
+  shift 2
+  if out="$("$@" 2>&1)"; then
+    ok "[$part] $desc ${out:+- $out}"; PASS=$((PASS + 1))
+    echo "| $part | $desc | PASS | ${out//|/\/} |" >> "$REPORT"
+  else
+    fail "[$part] $desc ${out:+- $out}"; FAILED=$((FAILED + 1))
+    echo "| $part | $desc | **FAIL** | ${out//|/\/} |" >> "$REPORT"
+  fi
+}
+
+# ---------------------------------------------------------------------------- helpers
+stacks_complete() {
+  local key status
+  for key in "${STACK_ORDER[@]}"; do
+    status="$(aws cloudformation describe-stacks --region "$(region_for "$key")" --stack-name "$(stack_name "$key")" --query 'Stacks[0].StackStatus' --output text 2>/dev/null)"
+    [[ "$status" == *_COMPLETE && "$status" != *ROLLBACK* && "$status" != DELETE* ]] || { echo "$key=$status"; return 1; }
+  done
+  echo "${#STACK_ORDER[@]} stacks complete"
+}
+http_status() { curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$1"; }
+expect_status() { local s; s="$(http_status "$1")"; echo "HTTP $s"; [[ " $2 " == *" $s "* ]]; }
+db_attr() { aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" --query "DBInstances[0].$1" --output text; }
+expect_db() { local v; v="$(db_attr "$1")"; echo "$1=$v"; [[ "$v" == "$2" ]]; }
+data_has_no_internet_route() {
+  local rt
+  rt="$(aws ec2 describe-route-tables --filters "Name=tag:Name,Values=$PROJECT-data-rt" \
+    --query "RouteTables[0].Routes[?DestinationCidrBlock=='0.0.0.0/0'] | length(@)" --output text)"
+  echo "default routes in data tier: $rt"; [[ "$rt" == "0" ]]
+}
+web_instances_private() {
+  local ids pub
+  ids="$(web_instance_ids)"; [[ -n "$ids" ]] || { echo "no instances"; return 1; }
+  # shellcheck disable=SC2086
+  pub="$(aws ec2 describe-instances --instance-ids $ids --query 'Reservations[].Instances[].PublicIpAddress' --output text)"
+  echo "public IPs: ${pub:-none}"; [[ -z "$pub" || "$pub" == "None" ]]
+}
+web_instances_multi_az() {
+  local azs
+  azs="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$PROJECT-web-asg" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].AvailabilityZone" --output text | tr '\t' '\n' | sort -u | tr '\n' ' ')"
+  echo "AZs: $azs"; [[ "$(wc -w <<<"$azs")" -ge 2 ]]
+}
+imdsv2_required() {
+  local ids v
+  ids="$(web_instance_ids)"
+  # shellcheck disable=SC2086
+  v="$(aws ec2 describe-instances --instance-ids $ids --query 'Reservations[].Instances[].MetadataOptions.HttpTokens' --output text | tr '\t' ' ')"
+  echo "HttpTokens: $v"; [[ "$v" != *optional* ]]
+}
+no_ssh_or_open_backend() {
+  local open
+  open="$(aws ec2 describe-security-groups --filters "Name=group-name,Values=$PROJECT-*" \
+    --query "SecurityGroups[?GroupName!='$PROJECT-alb-sg'].IpPermissions[?FromPort==\`22\` || IpRanges[?CidrIp=='0.0.0.0/0']][]" --output text)"
+  echo "${open:-no port 22 and no 0.0.0.0/0 ingress behind the ALB}"; [[ -z "$open" ]]
+}
+healthy_targets() {
+  local tg n
+  tg="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  n="$(aws elbv2 describe-target-health --target-group-arn "$tg" --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text)"
+  echo "healthy targets: $n"; [[ "$n" -ge 2 ]]
+}
+bucket_locked_down() {
+  local b pab ver
+  b="$(stack_output data BackupBucketName)"
+  pab="$(aws s3api get-public-access-block --bucket "$b" --query 'PublicAccessBlockConfiguration.[BlockPublicAcls,BlockPublicPolicy,IgnorePublicAcls,RestrictPublicBuckets]' --output text)"
+  ver="$(aws s3api get-bucket-versioning --bucket "$b" --query Status --output text)"
+  echo "$b public-block=[$pab] versioning=$ver"; [[ "$pab" == $'True\tTrue\tTrue\tTrue' && "$ver" == "Enabled" ]]
+}
+lifecycle_30_days() {
+  local b days
+  b="$(stack_output data BackupBucketName)"
+  days="$(aws s3api get-bucket-lifecycle-configuration --bucket "$b" --query "Rules[?ID=='expire-db-dumps-after-30-days'].Expiration.Days" --output text)"
+  echo "db dumps expire after $days days"; [[ "$days" == "30" ]]
+}
+simulate() { # simulate <role-name> <action> <resource> <expected allowed|explicitDeny|implicitDeny>
+  local arn d
+  arn="$(aws iam get-role --role-name "$1" --query Role.Arn --output text)"
+  d="$(aws iam simulate-principal-policy --policy-source-arn "$arn" --action-names "$2" --resource-arns "$3" \
+    --context-entries "ContextKeyName=aws:RequestedRegion,ContextKeyValues=$AWS_REGION,ContextKeyType=string" \
+    --query 'EvaluationResults[0].EvalDecision' --output text)"
+  echo "$1 $2 -> $d"; [[ "$d" == "$4" || ( "$4" == "denied" && "$d" != "allowed" ) ]]
+}
+metric_exists() {
+  local n
+  n="$(aws cloudwatch list-metrics --namespace "$1" --metric-name "$2" \
+    --dimensions "Name=AutoScalingGroupName,Value=$PROJECT-web-asg" --query 'length(Metrics)' --output text)"
+  echo "$1/$2 series: $n"; [[ "$n" -ge 1 ]]
+}
+alarm_exists() { local s; s="$(aws cloudwatch describe-alarms --alarm-names "$1" --query 'MetricAlarms[0].StateValue' --output text)"; echo "state $s"; [[ "$s" != "None" ]]; }
+sns_confirmed() {
+  local arn pending
+  arn="$(stack_output foundation OpsAlertTopicArn)"
+  pending="$(aws sns list-subscriptions-by-topic --topic-arn "$arn" --query "Subscriptions[?SubscriptionArn=='PendingConfirmation'] | length(@)" --output text)"
+  echo "unconfirmed subscriptions: $pending"; [[ "$pending" == "0" ]]
+}
+budget_exists() {
+  local amount
+  amount="$(aws budgets describe-budget --account-id "$(aws sts get-caller-identity --query Account --output text)" \
+    --budget-name "$PROJECT-monthly-budget" --query 'Budget.BudgetLimit.Amount' --output text)"
+  echo "limit $amount USD"; [[ -n "$amount" ]]
+}
+on_instance() { local id; id="$(healthy_instance_ids | awk '{print $1}')"; [[ -n "$id" ]] || { echo "no healthy server"; return 1; }; run_on_instance "$id" "$1"; }
+
+# ---------------------------------------------------------------------------- checks
+PORTAL_URL="$(stack_output app PortalUrl)"
+BUCKET="$(stack_output data BackupBucketName)"
+BUCKET_ARN="arn:aws:s3:::$BUCKET"
+MY_IP="$(detect_admin_cidr || echo unknown)"
+
+check "IaC" "All CloudFormation stacks deployed" stacks_complete
+check "IaC" "Region is eu-north-1 (data in Sweden)" bash -c "echo $AWS_REGION; [[ $AWS_REGION == eu-north-1 ]]"
+
+check "D1 Compute" "Portal start page answers" expect_status "$PORTAL_URL/" "200"
+check "D1 Compute" "Health endpoint answers" expect_status "$PORTAL_URL/healthz.php" "200"
+check "D1 Compute" "IMDSv2 required on web servers" imdsv2_required
+
+check "D3 Network" "wp-config.php is never served" expect_status "$PORTAL_URL/wp-config.php" "404"
+check "D3 Network" "wp-admin reachable from your IP ($MY_IP) only if inside ADMIN_CIDR" expect_status "$PORTAL_URL/wp-admin/" "200 302 403"
+check "D3 Network" "Web servers have no public IP" web_instances_private
+check "D3 Network" "No SSH and no open ingress behind the ALB" no_ssh_or_open_backend
+check "D3 Network" "Data tier has no route to the internet" data_has_no_internet_route
+check "D3 Network" "Database is not publicly accessible" expect_db PubliclyAccessible False
+
+check "D4 Storage" "Database storage encrypted" expect_db StorageEncrypted True
+EXPECTED_MULTI_AZ=False; [[ "$DB_MULTI_AZ" == "true" ]] && EXPECTED_MULTI_AZ=True
+check "D4 Storage" "Database Multi-AZ matches DB_MULTI_AZ=$DB_MULTI_AZ" expect_db MultiAZ "$EXPECTED_MULTI_AZ"
+check "D4 Storage" "Backup bucket private and versioned" bucket_locked_down
+check "D4 Storage" "Database dumps expire after 30 days" lifecycle_30_days
+
+check "D6 Scaling" "Web servers in at least two AZs" web_instances_multi_az
+check "D6 Scaling" "At least two healthy targets behind the ALB" healthy_targets
+
+check "D2 IAM" "Web role may write backups" simulate "$PROJECT-web-role" s3:PutObject "$BUCKET_ARN/db/test" allowed
+check "D2 IAM" "Web role may NOT delete backups" simulate "$PROJECT-web-role" s3:DeleteObject "$BUCKET_ARN/db/test" denied
+check "D2 IAM" "Consultant may list instances" simulate "$PROJECT-consultant-readonly" ec2:DescribeInstances "*" allowed
+check "D2 IAM" "Consultant may read logs" simulate "$PROJECT-consultant-readonly" logs:FilterLogEvents "*" allowed
+check "D2 IAM" "Consultant may NOT read backup data" simulate "$PROJECT-consultant-readonly" s3:GetObject "$BUCKET_ARN/db/test" denied
+check "D2 IAM" "Consultant may NOT stop instances" simulate "$PROJECT-consultant-readonly" ec2:StopInstances "*" denied
+check "D2 IAM" "IT operations may manage instances" simulate "$PROJECT-it-ops-admin" ec2:StopInstances "*" allowed
+
+check "D7 Monitoring" "Memory metric from CloudWatch agent" metric_exists CWAgent mem_available_percent
+check "D7 Monitoring" "Disk metric from CloudWatch agent" metric_exists CWAgent disk_used_percent
+for alarm in web-cpu-high web-memory-high web-disk-high db-cpu-high db-disk-high portal-unavailable backup-stale; do
+  check "D7 Monitoring" "Alarm $PROJECT-$alarm exists" alarm_exists "$PROJECT-$alarm"
+done
+check "D7 Monitoring" "Alert e-mail subscription confirmed" sns_confirmed
+check "Cost" "Monthly budget with alerts" budget_exists
+
+if [[ "$SKIP_INSTANCE_TESTS" == "false" ]]; then
+  check "D2 IAM" "No access keys on the server (instance role in use)" \
+    on_instance "test ! -e /root/.aws/credentials && aws sts get-caller-identity --query Arn --output text"
+  check "D4 Storage" "EFS mounted on the server" on_instance "mountpoint /mnt/efs && df -h /mnt/efs | tail -1"
+  check "D2 IAM" "Server can write to the backup bucket" \
+    on_instance "echo verify | aws s3 cp - s3://$BUCKET/files/verify/write-test.txt && echo write-ok"
+  check "D2 IAM" "Server can NOT delete from the backup bucket" \
+    on_instance "aws s3 rm s3://$BUCKET/files/verify/write-test.txt 2>&1 | grep -q AccessDenied && echo delete-denied"
+fi
+
+{
+  echo
+  echo "**Summary:** $PASS passed, $FAILED failed."
+} >> "$REPORT"
+echo
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  sed -i "s/$ACCOUNT_ID/************/g" "$REPORT"
+fi
+info "Report written to ${REPORT#"$ROOT_DIR"/}"
+if [[ "$FAILED" -eq 0 ]]; then
+  ok "All $PASS checks passed"
+else
+  fail "$FAILED of $((PASS + FAILED)) checks failed"
+  exit 1
+fi
+```
+
+### *__V49_resilience-test.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Runs the behaviour tests against the deployed environment and writes one Markdown report
+# (docs/resilience-<date>.md). Unlike V49_verify.sh these tests CHANGE the environment on purpose:
+# they create load, stress a server, terminate servers and can fail over the database.
+#
+# Usage: scripts/V49_resilience-test.sh <all|backup|alarms|load|self-healing|az-failure> [--with-db-failover]
+#
+#   backup      run the backup now and check it reached S3                       ~2 min
+#   alarms      stress CPU, memory and disk; wait for all three alarms (e-mails)  ~10-15 min
+#   load        month-end peak (120 real visitors) + stress until it scales out   ~22 min
+#   self-healing crash Apache (systemd restarts it) + failing server replaced     ~10-15 min
+#   az-failure  lose one AZ (optionally also fail over the database)              ~15-30 min
+#   all         everything above, then a full V49_verify.sh                       ~80-100 min
+set -uo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+TEST="${1:-}"
+DB_FLAG="${2:-}"
+SCRIPTS="$(dirname "$0")"
+[[ "$TEST" =~ ^(all|backup|alarms|load|self-healing|az-failure)$ ]] || die "Usage: $0 all|backup|alarms|load|self-healing|az-failure [--with-db-failover]"
+
+mkdir -p "$ROOT_DIR/docs"
+RESULT_FILE="$ROOT_DIR/docs/resilience-$(date +%Y-%m-%d-%H%M).md"
+export RESULT_FILE
+{
+  echo "# Resilience test report - Nordvik tenant portal"
+  echo
+  echo "Run: $(date '+%Y-%m-%d %H:%M %Z')  |  Region: $AWS_REGION  |  Test: $TEST ${DB_FLAG}"
+  echo
+  echo "| Area | Test | Result | Details |"
+  echo "|---|---|---|---|"
+} > "$RESULT_FILE"
+
+FAILED=0
+run() {
+  local name="$1"; shift
+  echo; info "===== $name ====="
+  if "$@"; then ok "$name finished"; else fail "$name failed"; FAILED=$((FAILED + 1)); fi
+}
+
+# The environment must be healthy before anything is broken on purpose
+info "Pre-check: environment healthy?"
+if ! bash "$SCRIPTS/V49_verify.sh" --skip-instance-tests >/dev/null 2>&1; then
+  warn "V49_verify.sh reports failures before the tests - results may be misleading"
+fi
+
+case "$TEST" in
+  backup)     run "Backup" bash "$SCRIPTS/V49_backup-now.sh" ;;
+  alarms)     run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait ;;
+  load)
+    run "Month-end peak" bash "$SCRIPTS/V49_load-test.sh" 120 10 5
+    run "Scale-out (stress)" bash "$SCRIPTS/V49_load-test.sh" 120 12 0 ;;
+  self-healing) run "Self-healing" bash "$SCRIPTS/V49_self-healing-test.sh" ;;
+  az-failure) run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG ;;
+  all)
+    run "Backup" bash "$SCRIPTS/V49_backup-now.sh"
+    run "Alarms" bash "$SCRIPTS/V49_alarm-test.sh" all --wait
+    info "Letting the stressed server recover (5 min) before the load test"
+    sleep 300
+    run "Month-end peak" bash "$SCRIPTS/V49_load-test.sh" 120 10 5
+    run "Scale-out (stress)" bash "$SCRIPTS/V49_load-test.sh" 120 12 0
+    info "Letting the servers calm down (5 min) before the self-healing test"
+    sleep 300
+    run "Self-healing" bash "$SCRIPTS/V49_self-healing-test.sh"
+    run "AZ failure" bash "$SCRIPTS/V49_az-failure-test.sh" $DB_FLAG
+    info "Final full verification after all tests"
+    if bash "$SCRIPTS/V49_verify.sh"; then
+      echo "| Verify | All configuration checks after the tests | PASS | see verification report |" >> "$RESULT_FILE"
+    else
+      echo "| Verify | All configuration checks after the tests | **FAIL** | see verification report |" >> "$RESULT_FILE"
+      FAILED=$((FAILED + 1))
+    fi
+    ;;
+esac
+
+{
+  echo
+  if [[ "$FAILED" -eq 0 ]]; then echo "**Summary:** all tests passed."; else echo "**Summary:** $FAILED test group(s) failed."; fi
+} >> "$RESULT_FILE"
+info "Report written to ${RESULT_FILE#"$ROOT_DIR"/}"
+cat "$RESULT_FILE"
+[[ "$FAILED" -eq 0 ]]
+```
+
+### *__V49_load-test.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Simulates the month-end peak (about 120 concurrent visitors) and shows how the Auto Scaling group reacts.
+# Uses only curl, so it runs from any machine with bash (also from GitHub Actions).
+#
+# Usage: scripts/V49_load-test.sh [visitors=120] [duration-minutes=20] [think-seconds=5]
+#
+# Each simulated visitor loads a page, reads it for think-seconds (randomised +-50 %) and loads the next.
+#
+# Two modes, chosen by think-seconds:
+#   think > 0  "month-end" - models real visitors. PASS = fewer than 5 % errors.
+#              Scaling out is not required: if the servers cope below the CPU target, staying at the
+#              minimum size is the correct (and cheapest) behaviour.
+#   think = 0  "stress"    - every visitor reloads without pause, far heavier than real traffic.
+#              PASS = Auto Scaling added servers. The error rate is reported for information.
+#
+# PASS when the group scaled out above its minimum size and fewer than 5 % of requests failed.
+# With RESULT_FILE set, the result lines are appended for the test report.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+CONCURRENCY="${1:-120}"
+DURATION_MIN="${2:-20}"
+THINK="${3:-5}"
+URL="$(stack_output app PortalUrl)/"
+ASG="$PROJECT-web-asg"
+END=$(( $(date +%s) + DURATION_MIN * 60 ))
+RESULTS="$(mktemp)"
+
+START_SIZE="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query "length(AutoScalingGroups[0].Instances[?LifecycleState=='InService'])" --output text)"
+MIN_GROUP_SIZE="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query "AutoScalingGroups[0].MinSize" --output text)"
+MAX_SEEN="$START_SIZE"
+
+info "Load test: $CONCURRENCY visitors (think time ${THINK}s) for $DURATION_MIN minutes against $URL"
+info "Servers in service at start: $START_SIZE (minimum $MIN_GROUP_SIZE)"
+
+worker() {
+  while [[ $(date +%s) -lt $END ]]; do
+    curl -s -o /dev/null -w '%{http_code} %{time_total}\n' --max-time 30 "$URL" >> "$RESULTS" || echo "000 30" >> "$RESULTS"
+    if [[ "$THINK" != "0" ]]; then
+      sleep "$(awk -v t="$THINK" -v r="$RANDOM" 'BEGIN { printf "%.1f", t * (0.5 + r / 32767) }')"
+    fi
+  done
+}
+
+for _ in $(seq 1 "$CONCURRENCY"); do worker & done
+# '|| true': kill fails when the workers have already finished, which must not change the exit code
+trap 'kill $(jobs -p) 2>/dev/null || true; rm -f "$RESULTS"' EXIT
+
+printf '%-8s %-8s %-10s %-10s %-10s %-8s\n' TIME DESIRED INSERVICE CPU_AVG% REQUESTS ERRORS
+while [[ $(date +%s) -lt $END ]]; do
+  sleep 60
+  read -r desired inservice < <(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+    --query "AutoScalingGroups[0].[DesiredCapacity, length(Instances[?LifecycleState=='InService'])]" --output text)
+  (( inservice > MAX_SEEN )) && MAX_SEEN="$inservice"
+  cpu="$(aws cloudwatch get-metric-statistics --namespace AWS/EC2 --metric-name CPUUtilization \
+    --dimensions Name=AutoScalingGroupName,Value="$ASG" --statistics Average --period 60 \
+    --start-time "$(date -u -d '-5 min' +%FT%TZ 2>/dev/null || date -u -v-5M +%FT%TZ)" --end-time "$(date -u +%FT%TZ)" \
+    --query 'sort_by(Datapoints, &Timestamp)[-1].Average' --output text)"
+  total="$(wc -l < "$RESULTS" | tr -d ' ')"
+  errors="$(grep -cv '^200 ' "$RESULTS" || true)"
+  printf '%-8s %-8s %-10s %-10s %-10s %-8s\n' "$(date +%H:%M)" "$desired" "$inservice" "${cpu%.*}" "$total" "$errors"
+done
+
+wait
+total="$(wc -l < "$RESULTS" | tr -d ' ')"
+errors="$(grep -cv '^200 ' "$RESULTS" || true)"
+avg="$(awk '{s+=$2} END {if (NR) printf "%.2f", s/NR}' "$RESULTS")"
+error_pct="$(awk -v e="$errors" -v t="$total" 'BEGIN { if (t) printf "%.1f", 100*e/t; else print 100 }')"
+ok "Done: $total requests, $errors non-200 ($error_pct %), average response time ${avg}s, servers $START_SIZE -> max $MAX_SEEN"
+CODES="$(awk '{print $1}' "$RESULTS" | sort | uniq -c | sort -rn | awk '{printf "%s:%s ", $2, $1}')"
+info "Status codes (000 = no answer within 30 s): $CODES"
+info "Scale-in happens automatically about 15 minutes after the load stops."
+
+SCALED=false; [[ "$MAX_SEEN" -gt "$MIN_GROUP_SIZE" ]] && SCALED=true
+LOW_ERRORS=false; awk -v p="$error_pct" 'BEGIN { exit !(p < 5) }' && LOW_ERRORS=true
+mark() { if [[ "$1" == "true" ]]; then echo PASS; else echo '**FAIL**'; fi; }
+
+if [[ "$THINK" == "0" ]]; then
+  # Stress mode: the point is to prove that the group scales out
+  [[ -n "${RESULT_FILE:-}" ]] && echo "| Scaling | Stress ($CONCURRENCY visitors without pause): Auto Scaling added servers | $(mark "$SCALED") | $START_SIZE -> max $MAX_SEEN servers; $error_pct % errors, avg ${avg}s, codes: $CODES |" >> "$RESULT_FILE"
+  [[ "$SCALED" == "true" ]]
+else
+  # Month-end mode: the point is that real visitors are served
+  [[ -n "${RESULT_FILE:-}" ]] && echo "| Scaling | Month-end peak ($CONCURRENCY visitors, think ${THINK}s): portal served them (< 5 % errors) | $(mark "$LOW_ERRORS") | $total requests, $error_pct % errors, avg ${avg}s; servers $START_SIZE -> max $MAX_SEEN |" >> "$RESULT_FILE"
+  [[ "$LOW_ERRORS" == "true" ]]
+fi
+```
+
+### *__V49_alarm-test.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Triggers the monitoring alarms on purpose so the e-mail flow can be verified and documented.
+# Runs through Systems Manager Run Command - no SSH and no open ports needed.
+#
+# Usage:
+#   scripts/V49_alarm-test.sh cpu [--wait]      # 12 min of 100 % CPU on one server   -> nordvik-web-cpu-high
+#   scripts/V49_alarm-test.sh memory [--wait]   # holds memory at ~88 % for 12 min (swap off) -> nordvik-web-memory-high
+#   scripts/V49_alarm-test.sh disk [--wait]     # fills the root disk to ~88 % for 15 min -> nordvik-web-disk-high
+#   scripts/V49_alarm-test.sh all [--wait]      # all three at once
+#   scripts/V49_alarm-test.sh status            # shows the state of all Nordvik alarms
+#
+# --wait   watches all alarms at once (max 20 min) and passes each one that went to ALARM, even if it
+#          has already recovered (read from the alarm history). Exits non-zero if one never fired.
+#          With RESULT_FILE set, one line per alarm is appended for the test report.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+TEST="${1:-status}"
+WAIT=false
+[[ "${2:-}" == "--wait" ]] && WAIT=true
+
+CPU_SCRIPT=$(cat <<'EOS'
+setsid nohup timeout 720 sh -c 'for c in $(seq $(nproc)); do yes > /dev/null & done; wait' >/dev/null 2>&1 &
+echo "CPU stress started for 12 minutes on $(hostname)"
+EOS
+)
+
+# Holds memory at ~88 % used for 12 minutes, adaptively: it allocates 16 MB at a time until /proc/meminfo
+# shows 88 % used and tops up if the kernel reclaims anything. It always keeps at least 80 MB available,
+# so nothing is OOM-killed. Runs as its own systemd unit (not inside the SSM agent's control group) and
+# with swap switched off for the duration - with swap the kernel moves other processes out and memory use
+# levels off around 70 % (seen in testing). Progress is logged to /var/log/nordvik-mem-test.log.
+MEMORY_SCRIPT=$(cat <<'EOS'
+cat > /var/tmp/nordvik-mem-test.py <<'PY'
+import time
+
+def meminfo():
+    info = {line.split(":")[0]: int(line.split()[1]) * 1024 for line in open("/proc/meminfo")}
+    return info
+
+def usage():
+    info = meminfo()
+    total = info["MemTotal"]
+    by_available = (total - info["MemAvailable"]) / total
+    # The CloudWatch agent (gopsutil) counts used = total - free - buffers - cached
+    by_agent = (total - info["MemFree"] - info["Buffers"] - info["Cached"] - info.get("SReclaimable", 0)) / total
+    return total, info["MemAvailable"], by_available, by_agent
+
+TARGET, CHUNK, KEEP_FREE = 0.88, 16 * 1024 * 1024, 80 * 1024 * 1024
+blocks, end, value, last_log = [], time.time() + 720, 0, 0
+with open("/var/log/nordvik-mem-test.log", "a") as log:
+    while time.time() < end:
+        total, available, used_avail, used_agent = usage()
+        used = max(used_avail, used_agent)
+        if used < TARGET and available - CHUNK > KEEP_FREE:
+            block = bytearray(CHUNK)
+            for i in range(0, CHUNK, 4096):
+                block[i] = 1
+            blocks.append(block)
+            continue
+        value = (value + 1) % 256
+        for block in blocks:
+            for i in range(0, CHUNK, 4096):
+                block[i] = value
+        if time.time() - last_log > 30:
+            log.write(f"{time.strftime('%H:%M:%S')} used(available) {used_avail:.1%} used(agent) {used_agent:.1%} "
+                      f"available {available // 1048576} MB held {len(blocks) * 16} MB\n")
+            log.flush()
+            last_log = time.time()
+        time.sleep(2)
+PY
+systemctl stop nordvik-memtest 2>/dev/null || true
+systemd-run --unit=nordvik-memtest --collect sh -c 'swapoff -a; timeout 740 python3 /var/tmp/nordvik-mem-test.py; swapon -a'
+echo "Memory stress started for 12 minutes on $(hostname) (own systemd unit, swap off) - progress in /var/log/nordvik-mem-test.log"
+EOS
+)
+
+DISK_SCRIPT=$(cat <<'EOS'
+FILL=/var/tmp/nordvik-alarm-test.fill
+read -r SIZE USED < <(df --output=size,used -B1 / | tail -1)
+NEED=$(( SIZE * 88 / 100 - USED ))
+[ "$NEED" -gt 0 ] && fallocate -l "$NEED" "$FILL"
+setsid nohup sh -c "sleep 900; rm -f $FILL" >/dev/null 2>&1 &
+df -h /
+echo "Disk filled to about 88 percent for 15 minutes on $(hostname)"
+EOS
+)
+
+alarm_state() {
+  aws cloudwatch describe-alarms --alarm-names "$1" --query 'MetricAlarms[0].StateValue' --output text
+}
+
+# went_to_alarm <alarm-name> <since ISO-8601> - prints the time of the first OK->ALARM change since then.
+# Reads the alarm history, so an alarm that fired and has already recovered still counts.
+went_to_alarm() {
+  aws cloudwatch describe-alarm-history --alarm-name "$1" --history-item-type StateUpdate \
+    --start-date "$2" --query "AlarmHistoryItems[?contains(HistorySummary, 'to ALARM')].Timestamp | [-1]" \
+    --output text 2>/dev/null
+}
+
+# peak_value <alarm-name> - highest value the stressed server reported since the test started,
+# so a failed alarm shows whether the stress never reached the threshold or the alarm missed it
+peak_value() {
+  local query
+  case "$1" in
+    *cpu-high)    query="SELECT MAX(CPUUtilization) FROM \"AWS/EC2\" WHERE InstanceId = '$INSTANCE'" ;;
+    *memory-high) query="SELECT MIN(mem_available_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE'" ;;
+    *disk-high)   query="SELECT MAX(disk_used_percent) FROM CWAgent WHERE InstanceId = '$INSTANCE' AND path = '/'" ;;
+    *) echo "n/a"; return ;;
+  esac
+  aws cloudwatch get-metric-data --start-time "$TEST_START" --end-time "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --metric-data-queries "[{\"Id\":\"p\",\"Expression\":\"${query//\"/\\\"}\",\"Period\":60}]" \
+    --query "$( [[ "$1" == *memory-high ]] && echo 'min' || echo 'max' )(MetricDataResults[0].Values)" \
+    --output text 2>/dev/null | awk '{ printf "%.1f", $1 }'
+}
+
+peak_label() { if [[ "$1" == *memory-high ]]; then echo "lowest memory available"; else echo "highest value"; fi; }
+
+# wait_for_alarms <name...> - watches all alarms at the same time (max 20 min)
+wait_for_alarms() {
+  local name stamp elapsed reason peak pending=("$@") still
+  local started; started=$(date +%s)
+  while (( ${#pending[@]} > 0 )); do
+    still=()
+    elapsed=$(( $(date +%s) - started ))
+    for name in "${pending[@]}"; do
+      stamp="$(went_to_alarm "$name" "$TEST_START")"
+      if [[ -n "$stamp" && "$stamp" != "None" ]]; then
+        ok "$name went to ALARM at $stamp (about $((elapsed / 60)) min after start) - e-mail sent to the operations topic"
+        [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | PASS | ALARM at $stamp, about $((elapsed / 60)) min after the stress started |" >> "$RESULT_FILE"
+      elif (( elapsed > 1200 )); then
+        reason="$(aws cloudwatch describe-alarms --alarm-names "$name" --query 'MetricAlarms[0].StateReason' --output text)"
+        peak="$(peak_value "$name")"
+        warn "$name did not go to ALARM from the stress within 20 minutes - $(peak_label "$name") on $INSTANCE: ${peak} % - $reason"
+        NOT_FIRED+=("$name|$peak")
+      else
+        still+=("$name")
+      fi
+    done
+    pending=("${still[@]+"${still[@]}"}")
+    if (( ${#pending[@]} > 0 )); then sleep 30; fi
+  done
+  return 0   # never let the loop's last test leak out as a failure under set -e
+}
+
+case "$TEST" in
+  status)
+    aws cloudwatch describe-alarms --alarm-name-prefix "$PROJECT-" \
+      --query 'MetricAlarms[].[AlarmName,StateValue,StateUpdatedTimestamp]' --output table
+    exit 0
+    ;;
+  cpu)    SCRIPT="$CPU_SCRIPT";    ALARMS=("$PROJECT-web-cpu-high") ;;
+  memory) SCRIPT="$MEMORY_SCRIPT"; ALARMS=("$PROJECT-web-memory-high") ;;
+  disk)   SCRIPT="$DISK_SCRIPT";   ALARMS=("$PROJECT-web-disk-high") ;;
+  all)    SCRIPT="$CPU_SCRIPT
+$MEMORY_SCRIPT
+$DISK_SCRIPT"
+          ALARMS=("$PROJECT-web-cpu-high" "$PROJECT-web-memory-high" "$PROJECT-web-disk-high") ;;
+  *) die "Usage: $0 cpu|memory|disk|all|status [--wait]" ;;
+esac
+
+INSTANCE="$(healthy_instance_ids | awk '{print $1}')"
+[[ -n "$INSTANCE" && "$INSTANCE" != "None" ]] || die "No web server in service"
+
+# Clean start: an earlier run may still be stressing a server and keeping its alarm in ALARM. Then no new
+# OK -> ALARM change can happen and the test would wrongly report the alarm as not firing.
+CLEANUP='pkill -x yes || true; pkill -f nordvik-alarm-test.fill || true; systemctl stop nordvik-memtest 2>/dev/null || true; swapon -a 2>/dev/null || true; rm -f /var/tmp/nordvik-alarm-test.fill; echo cleaned'
+for id in $(web_instance_ids); do
+  run_on_instance "$id" "$CLEANUP" >/dev/null 2>&1 || warn "Could not clean up $id"
+done
+info "Waiting until ${ALARMS[*]} are OK before stressing (max 10 min)"
+NOT_OK=0
+for _ in $(seq 1 20); do
+  NOT_OK=0
+  for alarm in "${ALARMS[@]}"; do [[ "$(alarm_state "$alarm")" == "OK" ]] || NOT_OK=$((NOT_OK + 1)); done
+  if [[ "$NOT_OK" -eq 0 ]]; then break; fi
+  sleep 30
+done
+if [[ "$NOT_OK" -eq 0 ]]; then ok "All alarms are OK - starting from a clean state"; else warn "$NOT_OK alarm(s) still not OK - results may be unreliable"; fi
+TEST_START="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+info "Running $TEST test on $INSTANCE via Systems Manager Run Command"
+run_on_instance "$INSTANCE" "$SCRIPT"
+ok "Test started - alarms normally fire within 5-10 minutes"
+[[ "$TEST" == "cpu" || "$TEST" == "all" ]] && warn "The CPU test may also make the Auto Scaling group add a server (expected behaviour)."
+
+# verify_notification_chain <alarm-name> <peak> - when the stress could not push the metric over the
+# threshold, prove the rest of the chain (alarm -> SNS -> e-mail) with set-alarm-state. CloudWatch runs the
+# alarm actions exactly as for a real alarm and resets the state itself at the next evaluation.
+verify_notification_chain() {
+  local name="$1" peak="$2" since stamp
+  since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+  info "Verifying the notification chain of $name with set-alarm-state"
+  aws cloudwatch set-alarm-state --alarm-name "$name" --state-value ALARM \
+    --state-reason "Nordvik resilience test: notification chain check ($(peak_label "$name") ${peak} %)"
+  for _ in $(seq 1 12); do
+    stamp="$(went_to_alarm "$name" "$since")"
+    if [[ -n "$stamp" && "$stamp" != "None" ]]; then
+      ok "$name went to ALARM at $stamp via set-alarm-state - e-mail sent to the operations topic"
+      [[ -n "${RESULT_FILE:-}" ]] && {
+        echo "| Alarm | $name - metric under stress | INFO | $(peak_label "$name") during the stress: ${peak} % - the alarm did not fire from the synthetic load |" >> "$RESULT_FILE"
+        echo "| Alarm | $name - notification chain (set-alarm-state) | PASS | ALARM at $stamp, actions ran (e-mail to the operations topic) |" >> "$RESULT_FILE"
+      }
+      return 0
+    fi
+    sleep 10
+  done
+  fail "$name: set-alarm-state did not reach ALARM"
+  [[ -n "${RESULT_FILE:-}" ]] && echo "| Alarm | $name | **FAIL** | no ALARM from the stress ($(peak_label "$name") ${peak} %) and set-alarm-state did not work |" >> "$RESULT_FILE"
+  return 1
+}
+
+if [[ "$WAIT" == "true" ]]; then
+  FAILED=0
+  NOT_FIRED=()
+  wait_for_alarms "${ALARMS[@]}"
+  for entry in "${NOT_FIRED[@]+"${NOT_FIRED[@]}"}"; do
+    verify_notification_chain "${entry%%|*}" "${entry#*|}" || FAILED=$((FAILED + 1))
+  done
+  if [[ "$TEST" == "memory" || "$TEST" == "all" ]]; then
+    info "Memory test log from $INSTANCE:"
+    MEMLOG="$(run_on_instance "$INSTANCE" "tail -n 4 /var/log/nordvik-mem-test.log; grep -E 'MemTotal|MemAvailable|^Cached|SwapTotal' /proc/meminfo" || true)"
+    echo "$MEMLOG"
+    # '|| true': a missing log is information only and must never fail the test under set -e/pipefail
+    LAST="$(grep 'used(available)' <<<"$MEMLOG" | tail -1 | tr -s ' \t' ' ' || true)"
+    [[ -n "${RESULT_FILE:-}" && -n "$LAST" ]] && echo "| Alarm | memory stress on the server (own measurement) | INFO | ${LAST} |" >> "$RESULT_FILE"
+  fi
+  exit "$FAILED"
+fi
+info "Watch with: $0 status"
+```
+
+### *__V49_self-healing-test.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Self-healing test - shows that the environment repairs itself without anyone doing anything.
+#
+#   1. Process crash: kills Apache on one server (SIGKILL to the whole service).
+#      systemd (Restart=always) must start it again within seconds - the server stays healthy.
+#   2. Failing server: disables the health endpoint on one server while it keeps running.
+#      The ALB must mark it unhealthy and stop sending it traffic, and Auto Scaling (HealthCheckType ELB)
+#      must terminate it and launch a healthy replacement - while the portal keeps answering.
+#
+# Usage: scripts/V49_self-healing-test.sh
+#
+# PASS: Apache restarted, the server was taken out of service within 2 min, it was replaced within
+# 15 min, and the portal answered at least 95 % of the probes meanwhile.
+# With RESULT_FILE set, the result lines are appended for the test report.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+ASG="$PROJECT-web-asg"
+URL="$(stack_output app PortalUrl)/"
+TG_ARN="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+PROBES="$(mktemp)"
+FAILED=0
+mark() { if [[ "$1" == "true" ]]; then echo PASS; else echo '**FAIL**'; fi; }
+report() { [[ -n "${RESULT_FILE:-}" ]] && echo "| Self-healing | $1 | $(mark "$2") | $3 |" >> "$RESULT_FILE"; return 0; }
+
+target_state() {
+  aws elbv2 describe-target-health --target-group-arn "$TG_ARN" --targets "Id=$1" \
+    --query 'TargetHealthDescriptions[0].TargetHealth.State' --output text 2>/dev/null || echo "gone"
+}
+healthy_count() {
+  aws elbv2 describe-target-health --target-group-arn "$TG_ARN" \
+    --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text
+}
+in_service_ids() {
+  aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].InstanceId" --output text
+}
+
+# The oldest server is past the 10-minute health check grace period, so Auto Scaling acts on its health
+# shellcheck disable=SC2046
+VICTIM="$(aws ec2 describe-instances --instance-ids $(healthy_instance_ids) \
+  --query 'sort_by(Reservations[].Instances[], &LaunchTime)[0].InstanceId' --output text)"
+MIN_GROUP_SIZE="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query 'AutoScalingGroups[0].MinSize' --output text)"
+info "Test server: $VICTIM (oldest in the group)   healthy targets now: $(healthy_count)"
+
+# ---------------------------------------------------------------------------- 1. process crash
+echo; info "1/2 Killing Apache on $VICTIM - systemd should restart it"
+CRASH_OUT="$(run_on_instance "$VICTIM" "BEFORE=\$(systemctl show -p NRestarts --value httpd); systemctl kill -s SIGKILL httpd; for i in \$(seq 1 30); do sleep 1; if systemctl is-active --quiet httpd && [ \"\$(systemctl show -p NRestarts --value httpd)\" -gt \"\$BEFORE\" ]; then echo \"RESTARTED_AFTER=\$i\"; break; fi; done; systemctl is-active httpd" || true)"
+echo "$CRASH_OUT"
+RESTART_S="$(grep -o 'RESTARTED_AFTER=[0-9]*' <<<"$CRASH_OUT" | cut -d= -f2 || true)"
+sleep 20
+STATE_AFTER_CRASH="$(target_state "$VICTIM")"
+if [[ -n "$RESTART_S" && "$STATE_AFTER_CRASH" == "healthy" ]]; then
+  ok "Apache restarted after ${RESTART_S} s and the server stayed healthy"
+  report "Crashed Apache restarted automatically (systemd)" true "back after ${RESTART_S} s, target still $STATE_AFTER_CRASH"
+else
+  fail "Apache was not restarted as expected (restart: ${RESTART_S:-none}, target: $STATE_AFTER_CRASH)"
+  report "Crashed Apache restarted automatically (systemd)" false "restart: ${RESTART_S:-none}, target: $STATE_AFTER_CRASH"
+  FAILED=$((FAILED + 1))
+fi
+
+# ---------------------------------------------------------------------------- 2. failing server
+echo; info "2/2 Disabling the health check on $VICTIM - the ALB and Auto Scaling should replace it"
+BEFORE_IDS="$(in_service_ids)"
+probe() {
+  while true; do
+    printf '%s %s\n' "$(date +%T)" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL")" >> "$PROBES"
+    sleep 2
+  done
+}
+probe & PROBE_PID=$!
+restore() {
+  kill "$PROBE_PID" 2>/dev/null || true
+  # If the test stops early and the server still exists, give it its health endpoint back
+  if [[ "$(target_state "$VICTIM")" =~ ^(healthy|unhealthy|initial)$ ]]; then
+    run_on_instance "$VICTIM" "[ -f /var/www/html/healthz.php.disabled ] && mv /var/www/html/healthz.php.disabled /var/www/html/healthz.php; true" >/dev/null 2>&1 || true
+  fi
+  rm -f "$PROBES"
+}
+trap restore EXIT
+
+T0=$(date +%s)
+run_on_instance "$VICTIM" "mv /var/www/html/healthz.php /var/www/html/healthz.php.disabled && echo health-check-disabled"
+
+UNHEALTHY_S=""
+for _ in $(seq 1 36); do                       # max 3 min
+  sleep 5
+  state="$(target_state "$VICTIM")"
+  if [[ "$state" == "unhealthy" || "$state" == "draining" || "$state" == "unused" || "$state" == "gone" ]]; then
+    UNHEALTHY_S=$(( $(date +%s) - T0 )); break
+  fi
+done
+info "ALB marked $VICTIM unhealthy after ${UNHEALTHY_S:-?} s"
+
+REPLACED_S=""; NEW_ID=""
+for _ in $(seq 1 90); do                       # max 15 min
+  sleep 10
+  current="$(in_service_ids)"
+  victim_left=true; grep -qw "$VICTIM" <<<"$current" && victim_left=false
+  NEW_ID="$(comm -13 <(tr '\t' '\n' <<<"$BEFORE_IDS" | sort) <(tr '\t' '\n' <<<"$current" | sort) | head -1)"
+  if [[ "$victim_left" == "true" && -n "$NEW_ID" && "$(target_state "$NEW_ID")" == "healthy" && "$(healthy_count)" -ge "$MIN_GROUP_SIZE" ]]; then
+    REPLACED_S=$(( $(date +%s) - T0 )); break
+  fi
+  info "waiting: $VICTIM in group: $([[ $victim_left == true ]] && echo no || echo yes)   new server: ${NEW_ID:-none}   healthy: $(healthy_count)"
+done
+sleep 10
+kill "$PROBE_PID" 2>/dev/null || true
+
+total="$(wc -l < "$PROBES" | tr -d ' ')"
+good="$(grep -c ' 200$' "$PROBES" || true)"
+availability="$(awk -v g="$good" -v t="$total" 'BEGIN { if (t) printf "%.2f", 100*g/t; else print 0 }')"
+
+DETECTED=false; [[ -n "$UNHEALTHY_S" && "$UNHEALTHY_S" -le 120 ]] && DETECTED=true
+REPLACED=false; [[ -n "$REPLACED_S" ]] && REPLACED=true
+AVAILABLE=false; awk -v a="$availability" 'BEGIN { exit !(a >= 95) }' && AVAILABLE=true
+
+report "ALB took the failing server out of service (<= 2 min)" "$DETECTED" "$VICTIM unhealthy after ${UNHEALTHY_S:-n/a} s"
+report "Auto Scaling replaced the failing server (<= 15 min)" "$REPLACED" "replacement ${NEW_ID:-none} healthy after $(( ${REPLACED_S:-0} / 60 )) min $(( ${REPLACED_S:-0} % 60 )) s"
+report "Portal answered during the failure (>= 95 %)" "$AVAILABLE" "$availability % of $total probes"
+
+for result in "$DETECTED" "$REPLACED" "$AVAILABLE"; do [[ "$result" == "true" ]] || FAILED=$((FAILED + 1)); done
+ok "Unhealthy after ${UNHEALTHY_S:-n/a} s, replaced after ${REPLACED_S:-n/a} s, availability $availability %"
+exit "$FAILED"
+```
+
+### *__V49_az-failure-test.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Simulates the loss of a whole Availability Zone and measures portal availability meanwhile.
+#
+#   1. Removes one AZ's subnet from the Auto Scaling group -> its servers are replaced in the other AZ
+#   2. Optionally forces an RDS Multi-AZ failover at the same time (--with-db-failover)
+#   3. Probes the portal every 2 seconds and reports availability
+#   4. Restores the original subnets and waits until servers run in both AZs again
+#
+# Usage: scripts/V49_az-failure-test.sh [--with-db-failover]
+#
+# PASS when availability stays at or above 95 % (90 % with a database failover, which takes 1-2 minutes).
+# With RESULT_FILE set, the result lines are appended for the test report.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+ASG="$PROJECT-web-asg"
+URL="$(stack_output app PortalUrl)/"
+PROBES="$(mktemp)"
+WITH_DB=false
+[[ "${1:-}" == "--with-db-failover" ]] && WITH_DB=true
+THRESHOLD=95; [[ "$WITH_DB" == "true" ]] && THRESHOLD=90
+
+ORIGINAL_SUBNETS="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query 'AutoScalingGroups[0].VPCZoneIdentifier' --output text)"
+FAILED_SUBNET="${ORIGINAL_SUBNETS%%,*}"
+REMAINING_SUBNET="${ORIGINAL_SUBNETS#*,}"
+FAILED_AZ="$(aws ec2 describe-subnets --subnet-ids "$FAILED_SUBNET" --query 'Subnets[0].AvailabilityZone' --output text)"
+RESTORED=false
+
+restore() {
+  if [[ "$RESTORED" != "true" ]]; then
+    info "Restoring subnets: $ORIGINAL_SUBNETS"
+    aws autoscaling update-auto-scaling-group --auto-scaling-group-name "$ASG" --vpc-zone-identifier "$ORIGINAL_SUBNETS"
+    RESTORED=true
+  fi
+  kill "$PROBE_PID" 2>/dev/null || true
+}
+
+probe() {
+  while true; do
+    printf '%s %s\n' "$(date +%T)" "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$URL")" >> "$PROBES"
+    sleep 2
+  done
+}
+
+azs_in_service() {
+  aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'].AvailabilityZone" --output text \
+    | tr '\t' '\n' | sort -u | wc -l | tr -d ' '
+}
+
+DB_AZ_BEFORE="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" \
+  --query 'DBInstances[0].AvailabilityZone' --output text)"
+
+info "Simulating loss of $FAILED_AZ (subnet $FAILED_SUBNET) - probing $URL"
+probe & PROBE_PID=$!
+trap restore EXIT
+sleep 10
+
+aws autoscaling update-auto-scaling-group --auto-scaling-group-name "$ASG" --vpc-zone-identifier "$REMAINING_SUBNET"
+ok "Auto Scaling group now only uses the remaining AZ"
+
+if [[ "$WITH_DB" == "true" ]]; then
+  info "Forcing RDS Multi-AZ failover (database currently in $DB_AZ_BEFORE)"
+  aws rds reboot-db-instance --db-instance-identifier "$PROJECT-db" --force-failover >/dev/null
+fi
+
+info "Waiting until no server is left in $FAILED_AZ (normally 5-10 minutes)"
+for _ in $(seq 1 60); do
+  sleep 20
+  left="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+    --query "length(AutoScalingGroups[0].Instances[?AvailabilityZone=='$FAILED_AZ'])" --output text)"
+  inservice="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+    --query "length(AutoScalingGroups[0].Instances[?LifecycleState=='InService'])" --output text)"
+  info "servers left in $FAILED_AZ: $left   in service: $inservice   last probe: $(tail -1 "$PROBES")"
+  [[ "$left" == "0" ]] && break
+done
+
+DB_AZ_AFTER="$DB_AZ_BEFORE"
+if [[ "$WITH_DB" == "true" ]]; then
+  # The failover can start several minutes after the API call - wait until the primary has moved
+  info "Waiting for the database to move away from $DB_AZ_BEFORE (max 15 min)"
+  for _ in $(seq 1 90); do
+    DB_AZ_AFTER="$(aws rds describe-db-instances --db-instance-identifier "$PROJECT-db" \
+      --query 'DBInstances[0].AvailabilityZone' --output text)"
+    [[ "$DB_AZ_AFTER" != "$DB_AZ_BEFORE" ]] && break
+    sleep 10
+  done
+  aws rds wait db-instance-available --db-instance-identifier "$PROJECT-db"
+  info "Database primary: $DB_AZ_BEFORE -> $DB_AZ_AFTER"
+  aws rds describe-events --source-type db-instance --source-identifier "$PROJECT-db" --duration 30 \
+    --query "Events[?contains(Message, 'ailover')].[Date, Message]" --output text || true
+fi
+sleep 30
+kill "$PROBE_PID" 2>/dev/null || true
+
+total="$(wc -l < "$PROBES" | tr -d ' ')"
+good="$(grep -c ' 200$' "$PROBES" || true)"
+availability="$(awk -v g="$good" -v t="$total" 'BEGIN { if (t) printf "%.2f", 100*g/t; else print 0 }')"
+ok "Probes: $total   HTTP 200: $good   availability during the AZ loss: $availability %"
+grep -v ' 200$' "$PROBES" | head -20 || true
+
+restore
+healthy_targets() {
+  local tg
+  tg="$(aws elbv2 describe-target-groups --names "$PROJECT-web-tg" --query 'TargetGroups[0].TargetGroupArn' --output text)"
+  aws elbv2 describe-target-health --target-group-arn "$tg" \
+    --query "length(TargetHealthDescriptions[?TargetHealth.State=='healthy'])" --output text
+}
+MIN_GROUP_SIZE="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$ASG" \
+  --query "AutoScalingGroups[0].MinSize" --output text)"
+info "Waiting until servers run in both AZs and pass the load balancer health check (max 25 min)"
+for _ in $(seq 1 50); do
+  [[ "$(azs_in_service)" -ge 2 && "$(healthy_targets)" -ge "$MIN_GROUP_SIZE" ]] && break
+  sleep 30
+done
+BOTH_AZS=false; [[ "$(azs_in_service)" -ge 2 && "$(healthy_targets)" -ge "$MIN_GROUP_SIZE" ]] && BOTH_AZS=true
+ok "After restore: servers in $(azs_in_service) AZ(s), $(healthy_targets) healthy behind the ALB"
+
+PASSED=false; awk -v a="$availability" -v t="$THRESHOLD" 'BEGIN { exit !(a >= t) }' && PASSED=true
+
+if [[ -n "${RESULT_FILE:-}" ]]; then
+  echo "| Availability | Portal answered while $FAILED_AZ was lost (>= $THRESHOLD %) | $([[ $PASSED == true ]] && echo PASS || echo '**FAIL**') | $availability % of $total probes |" >> "$RESULT_FILE"
+  if [[ "$WITH_DB" == "true" ]]; then
+    DB_OK=false; [[ "$DB_AZ_AFTER" != "$DB_AZ_BEFORE" ]] && DB_OK=true
+    echo "| Availability | Database failed over to the standby AZ | $([[ $DB_OK == true ]] && echo PASS || echo '**FAIL**') | $DB_AZ_BEFORE -> $DB_AZ_AFTER |" >> "$RESULT_FILE"
+  fi
+  echo "| Availability | Servers back in both AZs and healthy after the test | $([[ $BOTH_AZS == true ]] && echo PASS || echo '**FAIL**') | $(azs_in_service) AZs, $(healthy_targets) healthy targets |" >> "$RESULT_FILE"
+fi
+[[ "$PASSED" == "true" ]]
+```
+
+### *__V49_backup-now.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Runs the backup immediately on one web server, checks the result in S3 and refreshes the
+# backup freshness metric. Verifies the backup chain without waiting for the night run.
+#
+# Usage: scripts/V49_backup-now.sh
+#
+# PASS when a new, non-empty database dump and the file-sync marker reached S3 in the last 15 minutes.
+# With RESULT_FILE set, the result line is appended for the test report.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+INSTANCE="$(healthy_instance_ids | awk '{print $1}')"
+BUCKET="$(stack_output data BackupBucketName)"
+
+info "Running backup on $INSTANCE"
+run_on_instance "$INSTANCE" "FORCE=1 /usr/local/bin/nordvik-backup.sh; tail -n 5 /var/log/nordvik-backup.log" || true
+
+# Newest object under a prefix: "key<TAB>size<TAB>last-modified"
+newest() {
+  aws s3api list-objects-v2 --bucket "$BUCKET" --prefix "$1" \
+    --query 'sort_by(Contents, &LastModified)[-1].[Key, Size, LastModified]' --output text 2>/dev/null || true
+}
+age_minutes() {
+  local stamp
+  stamp="$(date -u -d "$1" +%s 2>/dev/null || echo 0)"
+  echo $(( ( $(date -u +%s) - stamp ) / 60 ))
+}
+
+read -r DB_KEY DB_SIZE DB_TIME <<<"$(newest db/)"
+read -r _ _ FILES_TIME <<<"$(newest files/last-backup.json)"
+DB_AGE="$(age_minutes "${DB_TIME:-1970-01-01}")"
+FILES_AGE="$(age_minutes "${FILES_TIME:-1970-01-01}")"
+
+info "Newest database dump: ${DB_KEY:-none} (${DB_SIZE:-0} bytes, $DB_AGE min old)"
+info "File sync marker:     files/last-backup.json ($FILES_AGE min old)"
+
+info "Refreshing the backup freshness metric"
+OUT="$(mktemp)"
+aws lambda invoke --function-name "$PROJECT-backup-check" "$OUT" >/dev/null && cat "$OUT" && echo
+rm -f "$OUT"
+
+PASSED=false
+[[ "$DB_AGE" -le 15 && "${DB_SIZE:-0}" -gt 0 && "$FILES_AGE" -le 15 ]] && PASSED=true
+if [[ -n "${RESULT_FILE:-}" ]]; then
+  echo "| Backup | Database dump and file sync reached S3 | $([[ $PASSED == true ]] && echo PASS || echo '**FAIL**') | dump ${DB_SIZE:-0} bytes, $DB_AGE min old; files $FILES_AGE min old |" >> "$RESULT_FILE"
+fi
+if [[ "$PASSED" == "true" ]]; then
+  ok "Backup chain verified"
+else
+  fail "No fresh backup found in s3://$BUCKET"
+  exit 1
+fi
+```
+
+### *__V49_create-iam-users.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Creates the people who use the environment and places them in the right group.
+# Users get no permissions of their own - the group only allows assuming the matching role
+# (nordvik-it-ops-admin or nordvik-consultant-readonly), which requires MFA.
+#
+# Usage:
+#   scripts/V49_create-iam-users.sh it-ops anna.lind erik.berg sara.nyberg
+#   scripts/V49_create-iam-users.sh consultant consultant.extern
+#
+# Each user gets a one-time console password that must be changed at first sign-in.
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+[[ $# -ge 2 ]] || die "Usage: $0 <it-ops|consultant> <username> [username...]"
+case "$1" in
+  it-ops)     GROUP="$PROJECT-it-ops" ;;
+  consultant) GROUP="$PROJECT-consultants" ;;
+  *) die "Group must be it-ops or consultant" ;;
+esac
+shift
+
+ACCOUNT_ID="$(aws sts get-caller-identity --query Account --output text)"
+
+# Account-wide password policy (applies to all IAM users in the account)
+aws iam update-account-password-policy \
+  --minimum-password-length 14 --require-symbols --require-numbers \
+  --require-uppercase-characters --require-lowercase-characters \
+  --allow-users-to-change-password --password-reuse-prevention 5 --max-password-age 90
+ok "Account password policy set (14+ characters, 90 days)"
+
+for user in "$@"; do
+  if aws iam get-user --user-name "$user" >/dev/null 2>&1; then
+    warn "$user already exists - only adding to $GROUP"
+  else
+    aws iam create-user --user-name "$user" --path "/$PROJECT/" \
+      --tags Key=Project,Value="$PROJECT" Key=Group,Value="$GROUP" >/dev/null
+    password="$(openssl rand -hex 8)Aa1!"
+    aws iam create-login-profile --user-name "$user" --password "$password" --password-reset-required >/dev/null
+    ok "Created $user - one-time password: $password"
+  fi
+  aws iam add-user-to-group --user-name "$user" --group-name "$GROUP"
+  ok "$user is a member of $GROUP"
+done
+
+echo
+info "Console sign-in:  https://$ACCOUNT_ID.signin.aws.amazon.com/console"
+info "Each user must: 1) change password  2) add an MFA device (IAM > Security credentials)"
+info "Then switch role: $(stack_output iam "$([[ $GROUP == *it-ops ]] && echo ItOpsSwitchRoleUrl || echo ConsultantSwitchRoleUrl)")"
+```
+
+### *__V49_set-admin-cidr.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Changes the administrative network everywhere it is enforced:
+#   - ALB listener rules for /wp-admin and /wp-login.php   (stack app)
+#   - IAM trust policy of the IT operations role           (stack iam)
+#   - IAM deny of Session Manager / Run Command outside it  (stack iam)
+#
+# Lab:        scripts/V49_set-admin-cidr.sh                    (your current public IP/32)
+# Handover:   scripts/V49_set-admin-cidr.sh 198.51.100.0/24    (Nordvik office network)
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+if [[ $# -ge 1 ]]; then
+  ADMIN_CIDR="$1"
+else
+  ADMIN_CIDR="$(detect_admin_cidr)" || die "Could not detect your public IP - pass a CIDR as argument"
+fi
+[[ "$ADMIN_CIDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]] || die "Not a valid IPv4 CIDR: $ADMIN_CIDR"
+
+info "Setting the administrative network to $ADMIN_CIDR"
+export ADMIN_CIDR
+bash "$(dirname "$0")/V49_deploy.sh" iam app
+
+# Keep the config file in sync so the next full deploy does not revert the change
+if [[ -f "$CONFIG_FILE" ]]; then
+  if grep -q '^ADMIN_CIDR=' "$CONFIG_FILE"; then
+    sed -i.bak "s|^ADMIN_CIDR=.*|ADMIN_CIDR=$ADMIN_CIDR|" "$CONFIG_FILE" && rm -f "$CONFIG_FILE.bak"
+  else
+    echo "ADMIN_CIDR=$ADMIN_CIDR" >> "$CONFIG_FILE"
+  fi
+  ok "Updated ADMIN_CIDR in ${CONFIG_FILE#"$ROOT_DIR"/}"
+fi
+```
+
+### *__V49_destroy.sh__*
+
+```bash
+#!/usr/bin/env bash
+# Removes the whole Nordvik environment (reverse dependency order) to stop all costs.
+# The RDS instance leaves a final snapshot (DeletionPolicy: Snapshot) - delete it manually if not needed.
+# The backup bucket is retained by CloudFormation and is emptied and deleted here.
+#
+# Usage: scripts/V49_destroy.sh [--yes] [--keep-github] [--delete-snapshots]
+#   --yes               no interactive confirmation (used by GitHub Actions)
+#   --keep-github       keep stack 07 (the GitHub deploy role) - required when run from GitHub Actions,
+#                       since a role cannot delete itself while it is being used
+#   --delete-snapshots  also delete the final RDS snapshot(s) (otherwise they are kept and cost storage)
+set -euo pipefail
+source "$(dirname "$0")/V49_lib.sh"
+require_cli
+
+ASSUME_YES=false; KEEP_GITHUB=false; DELETE_SNAPSHOTS=false
+for arg in "$@"; do
+  case "$arg" in
+    --yes) ASSUME_YES=true ;;
+    --keep-github) KEEP_GITHUB=true ;;
+    --delete-snapshots) DELETE_SNAPSHOTS=true ;;
+    *) die "Unknown option: $arg" ;;
+  esac
+done
+
+if [[ "$ASSUME_YES" != "true" ]]; then
+  warn "This deletes ALL Nordvik stacks in $AWS_REGION and the budget in $BUDGET_REGION, including the backup bucket."
+  read -r -p "Type the project name ($PROJECT) to continue: " answer
+  [[ "$answer" == "$PROJECT" ]] || die "Aborted"
+fi
+
+# Deletes every object version and delete marker in a versioned bucket, then the bucket itself
+empty_and_delete_bucket() {
+  local bucket="$1" kind batch
+  aws s3api head-bucket --bucket "$bucket" 2>/dev/null || return 0
+  info "Emptying bucket $bucket"
+  for kind in Versions DeleteMarkers; do
+    while true; do
+      batch="$(aws s3api list-object-versions --bucket "$bucket" --no-paginate \
+        --query "{Objects: ${kind}[:1000].{Key: Key, VersionId: VersionId}, Quiet: \`true\`}" --output json)"
+      grep -q '"Key"' <<<"$batch" || break
+      aws s3api delete-objects --bucket "$bucket" --delete "$batch" >/dev/null
+    done
+  done
+  aws s3api delete-bucket --bucket "$bucket"
+  ok "Deleted bucket $bucket"
+}
+
+# IAM groups cannot be deleted while they have members. The users themselves are kept
+# (they were created by V49_create-iam-users.sh, not by CloudFormation).
+empty_iam_groups() {
+  local group user
+  for group in "$PROJECT-it-ops" "$PROJECT-consultants"; do
+    aws iam get-group --group-name "$group" >/dev/null 2>&1 || continue
+    for user in $(aws iam get-group --group-name "$group" --query 'Users[].UserName' --output text); do
+      aws iam remove-user-from-group --group-name "$group" --user-name "$user"
+      info "Removed $user from $group (the user still exists)"
+    done
+  done
+}
+
+delete_stack() {
+  local name region
+  name="$(stack_name "$1")"
+  region="$(region_for "$1")"
+  aws cloudformation describe-stacks --region "$region" --stack-name "$name" >/dev/null 2>&1 || { info "$name does not exist"; return 0; }
+  info "Deleting $name ($region)"
+  aws cloudformation delete-stack --region "$region" --stack-name "$name"
+  aws cloudformation wait stack-delete-complete --region "$region" --stack-name "$name"
+  ok "$name deleted"
+}
+
+BACKUP_BUCKET="$(stack_output data BackupBucketName || true)"
+TRAIL_BUCKET="$(stack_output foundation TrailBucketName || true)"
+
+if [[ "$KEEP_GITHUB" == "true" ]]; then
+  info "Keeping $(stack_name github) (GitHub deploy role)"
+else
+  delete_stack github
+fi
+delete_stack monitoring
+delete_stack app
+empty_iam_groups
+delete_stack iam
+delete_stack data
+delete_stack security
+delete_stack network
+
+# Both buckets are retained by CloudFormation; remove them once the trail has stopped writing
+delete_stack foundation
+delete_stack budget
+[[ -n "$TRAIL_BUCKET" && "$TRAIL_BUCKET" != "None" ]] && empty_and_delete_bucket "$TRAIL_BUCKET" || true
+[[ -n "$BACKUP_BUCKET" && "$BACKUP_BUCKET" != "None" ]] && empty_and_delete_bucket "$BACKUP_BUCKET" || true
+
+SNAPSHOTS="$(aws rds describe-db-snapshots --snapshot-type manual \
+  --query "DBSnapshots[?starts_with(DBSnapshotIdentifier, '$PROJECT')].DBSnapshotIdentifier" --output text || true)"
+if [[ -n "$SNAPSHOTS" && "$SNAPSHOTS" != "None" ]]; then
+  if [[ "$DELETE_SNAPSHOTS" == "true" ]]; then
+    for snapshot in $SNAPSHOTS; do
+      aws rds delete-db-snapshot --db-snapshot-identifier "$snapshot" >/dev/null
+      ok "Deleted RDS snapshot $snapshot"
+    done
+  else
+    info "Final RDS snapshot(s) kept - delete when no longer needed (or rerun with --delete-snapshots):"
+    printf '  %s\n' $SNAPSHOTS
+  fi
+fi
+ok "Environment removed"
+```
+
+### *__nordvik.env.example__*
+
+```bash
+# Nordvik tenant portal - deployment settings.
+# Copy to config/nordvik.env (ignored by git) and adjust:  cp config/nordvik.env.example config/nordvik.env
+
+AWS_REGION=eu-north-1               # Stockholm - all data stays in Sweden
+PROJECT=nordvik                     # company prefix for every resource name
+BUCKET_SUFFIX=03timnor-01           # username + sequence number -> nordvik-backup-03timnor-01
+
+ALERT_EMAIL=you@example.com         # lab: your own e-mail. Production: Nordvik operations mail
+
+# Administrative network. Empty = your current public IP/32 is detected automatically (lab).
+# Production (at handover):  ADMIN_CIDR=198.51.100.0/24
+ADMIN_CIDR=
+
+MONTHLY_BUDGET_USD=120
+ENABLE_CLOUDTRAIL=true              # false if the account already has a trail
+
+# Compute
+INSTANCE_TYPE=t3.micro
+MIN_SIZE=2                          # one server per Availability Zone
+MAX_SIZE=6
+MONTH_END_MIN_SIZE=4                # 25th - 2nd
+WORDPRESS_VERSION=latest
+
+# Cost / availability switches
+DB_MULTI_AZ=true                    # false = cheaper lab mode inside the free tier (no AZ failover for the DB)
+DB_INSTANCE_CLASS=db.t4g.micro
+DB_BACKUP_RETENTION_DAYS=1          # max 1 on AWS Free plan accounts (S3 dumps give the 30 days)
+NAT_TYPE=Instance                   # Instance (about 6 USD/month) or Gateway (about 35 USD/month)
+NAT_INSTANCE_TYPE=t4g.micro         # must be Free Tier eligible on AWS Free plan accounts
+ENABLE_WAF=false                    # true = AWS WAF managed rules (about 8-10 USD/month)
+REQUIRE_MFA=true                    # MFA required to assume the IT operations / consultant roles
+
+# Optional HTTPS (requires your own domain and an ACM certificate in eu-north-1)
+CERTIFICATE_ARN=
+DOMAIN_NAME=
+
+# Optional cross-account consultant
+CONSULTANT_ACCOUNT_ID=
+CONSULTANT_EXTERNAL_ID=              # random value agreed with the consultant (openssl rand -hex 16)
+
+# Optional GitHub Actions deployment (stack 07)
+GITHUB_OWNER=03timnor
+GITHUB_REPO=AWS_MOV25
+GITHUB_OWNER_ID=318544287           # numeric IDs GitHub puts in the OIDC token (public, not secret)
+GITHUB_REPO_ID=1418507376
+CREATE_OIDC_PROVIDER=true
+```
+
+### *__.github/workflows/V49_validate.yml__*
+
+```yaml
+# V49 Examination - lints the CloudFormation templates and shell scripts in V49_Examination/.
+# Only runs when something in V49_Examination (or this workflow) changes, so other weeks are unaffected.
+# No AWS credentials needed.
+name: V49 validate
+
+on:
+  push:
+    paths:
+      - "V49_Examination/**"
+      - ".github/workflows/V49_*.yml"
+  pull_request:
+    paths:
+      - "V49_Examination/**"
+      - ".github/workflows/V49_*.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Install linters
+        run: |
+          pip install cfn-lint
+          sudo apt-get update && sudo apt-get install -y shellcheck
+
+      - name: Lint CloudFormation and scripts
+        run: bash scripts/V49_validate.sh --offline
+```
+
+### *__.github/workflows/V49_deploy.yml__*
+
+```yaml
+# V49 Examination - deploys the Nordvik environment from V49_Examination/ with short-lived
+# credentials (OpenID Connect). No AWS access keys are stored in GitHub.
+#
+# Prerequisites (once):
+#   1. Locally: V49_Examination/scripts/V49_deploy.sh github   -> creates nordvik-github-deploy-role
+#   2. GitHub > Settings > Environments > "production" (add yourself as required reviewer)
+#   3. GitHub > Settings > Secrets and variables > Actions > Variables:
+#        AWS_DEPLOY_ROLE_ARN, ALERT_EMAIL, ADMIN_CIDR (198.51.100.0/24 in production)
+#        ENABLE_WEEKLY_REFRESH = true   (optional - turns on the Monday image refresh)
+#        DB_MULTI_AZ = false            (optional - default true; set false only if the account does not allow Multi-AZ)
+#        DB_BACKUP_RETENTION_DAYS = 7   (optional - default 1, the Free plan maximum)
+#
+# The weekly run redeploys the app stack only. The AMI is resolved on every deploy, so new servers
+# start from the latest patched Amazon Linux image (rolling replacement, portal stays up).
+name: V49 deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      stacks:
+        description: "Stacks to deploy (space separated, empty = all)"
+        required: false
+        default: ""
+  schedule:
+    - cron: "0 4 * * 1"   # Mondays 04:00 UTC
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  deploy:
+    # The scheduled run only happens when explicitly enabled (avoids failing runs after the course)
+    if: github.event_name != 'schedule' || vars.ENABLE_WEEKLY_REFRESH == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: eu-north-1
+      ALERT_EMAIL: ${{ vars.ALERT_EMAIL }}
+      ADMIN_CIDR: ${{ vars.ADMIN_CIDR }}
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
+      DB_BACKUP_RETENTION_DAYS: ${{ vars.DB_BACKUP_RETENTION_DAYS || '1' }}
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Validate templates and scripts
+        run: |
+          pip install cfn-lint
+          bash scripts/V49_validate.sh --offline
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          role-session-name: github-v49-${{ github.run_id }}
+
+      - name: Deploy
+        env:
+          STACKS: ${{ github.event.inputs.stacks }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          test -n "$ADMIN_CIDR" || { echo "Set the ADMIN_CIDR repository variable"; exit 1; }
+          if [ "$EVENT" = "schedule" ]; then
+            bash scripts/V49_deploy.sh app
+          else
+            # shellcheck disable=SC2086 - word splitting of the stack list is intended
+            bash scripts/V49_deploy.sh $STACKS
+          fi
+
+      - name: Verify
+        run: bash scripts/V49_verify.sh --skip-instance-tests
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: v49-verification-report
+          path: V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
+```
+
+### *__.github/workflows/V49_verify.yml__*
+
+```yaml
+# V49 Examination - verifies that the running Nordvik environment meets the requirements
+# (network, IAM, storage, scaling, monitoring, cost) by running scripts/V49_verify.sh.
+#
+#   - Manual: Actions > V49 verify > Run workflow
+#   - Daily 07:30 Swedish time if the repository variable ENABLE_DAILY_VERIFY = true
+#
+# A failed check makes the run red, and GitHub e-mails you about failed runs.
+# The report is shown on the run's summary page and saved as an artifact.
+# The AWS account ID is masked in the logs and redacted from the report (public repository).
+name: V49 verify
+
+on:
+  workflow_dispatch:
+    inputs:
+      instance_tests:
+        description: "Also test on a web server via Systems Manager (EFS mounted, no keys, backup write/no delete)"
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    - cron: "30 6 * * *"   # 06:30 UTC = 07:30 Swedish time (winter)
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  verify:
+    # Runs from main without the "production" environment, so the daily check needs no approval
+    if: github.event_name != 'schedule' || vars.ENABLE_DAILY_VERIFY == 'true'
+    runs-on: ubuntu-latest
+    env:
+      AWS_REGION: eu-north-1
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-session-name: github-v49-verify-${{ github.run_id }}
+          mask-aws-account-id: true
+
+      - name: Verify the environment
+        env:
+          INSTANCE_TESTS: ${{ github.event_name == 'schedule' || github.event.inputs.instance_tests == 'true' }}
+        run: |
+          if [ "$INSTANCE_TESTS" = "true" ]; then
+            bash scripts/V49_verify.sh
+          else
+            bash scripts/V49_verify.sh --skip-instance-tests
+          fi
+
+      - name: Show report on the summary page
+        if: always()
+        run: |
+          for report in docs/verification-*.md; do
+            if [ -f "$report" ]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Save report
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: v49-verification-report-${{ github.run_number }}
+          path: V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
+          retention-days: 30
+```
+
+### *__.github/workflows/V49_resilience.yml__*
+
+```yaml
+# V49 Examination - behaviour tests against the running Nordvik environment:
+# backup, alarms (CPU/memory/disk e-mails), scaling under month-end load, self-healing (crashed service,
+# failing server replaced) and loss of an Availability Zone.
+#
+# These tests CHANGE the environment on purpose (load, stressed servers, terminated servers,
+# optional database failover). Manual only, runs in the protected "production" environment.
+# The report is shown on the run's summary page and saved as an artifact.
+name: V49 resilience tests
+
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Which test to run"
+        type: choice
+        required: true
+        default: all
+        options: [all, backup, alarms, load, self-healing, az-failure]
+      with_db_failover:
+        description: "AZ failure: also force an RDS Multi-AZ failover"
+        type: boolean
+        required: false
+        default: true
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  resilience:
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 150
+    env:
+      AWS_REGION: eu-north-1
+      DB_MULTI_AZ: ${{ vars.DB_MULTI_AZ || 'true' }}
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          role-session-name: github-v49-resilience-${{ github.run_id }}
+
+      - name: Run tests
+        env:
+          TEST: ${{ github.event.inputs.test }}
+          WITH_DB: ${{ github.event.inputs.with_db_failover }}
+        run: |
+          DB_FLAG=""
+          if [ "$WITH_DB" = "true" ] && [ "$DB_MULTI_AZ" = "true" ]; then DB_FLAG="--with-db-failover"; fi
+          bash scripts/V49_resilience-test.sh "$TEST" $DB_FLAG
+
+      - name: Show report on the summary page
+        if: always()
+        run: |
+          for report in docs/resilience-*.md docs/verification-*.md; do
+            if [ -f "$report" ]; then { cat "$report"; echo; } >> "$GITHUB_STEP_SUMMARY"; fi
+          done
+
+      - name: Save reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: v49-resilience-report-${{ github.run_number }}
+          path: |
+            V49_Examination/docs/resilience-*.md
+            V49_Examination/docs/verification-*.md
+          if-no-files-found: ignore
+          retention-days: 30
+```
+
+### *__.github/workflows/V49_destroy.yml__*
+
+```yaml
+# V49 Examination - removes the whole Nordvik environment to stop all costs.
+# Manual only, with three safety catches:
+#   1. You must type the project name ("nordvik") in the confirm field
+#   2. The job runs in the "production" environment (waits for your approval if you added a reviewer)
+#   3. Only one deploy/destroy can run at a time (shared concurrency group)
+#
+# The GitHub deploy role (stack 07) is kept so the environment can be deployed again from GitHub.
+# Remove it from your own computer with: V49_Examination/scripts/V49_destroy.sh
+name: V49 destroy
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: 'Type "nordvik" to delete the whole environment'
+        required: true
+        default: ""
+      delete_snapshots:
+        description: "Also delete the final RDS snapshot (otherwise kept)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: v49-nordvik-deploy
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: V49_Examination
+
+jobs:
+  destroy:
+    if: github.event.inputs.confirm == 'nordvik'
+    runs-on: ubuntu-latest
+    environment: production
+    env:
+      AWS_REGION: eu-north-1
+      CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: AWS credentials via OIDC (no stored keys)
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: eu-north-1
+          role-duration-seconds: 7200
+          mask-aws-account-id: true
+          role-session-name: github-v49-destroy-${{ github.run_id }}
+
+      - name: Destroy
+        env:
+          DELETE_SNAPSHOTS: ${{ github.event.inputs.delete_snapshots }}
+        run: |
+          ARGS="--yes --keep-github"
+          if [ "$DELETE_SNAPSHOTS" = "true" ]; then ARGS="$ARGS --delete-snapshots"; fi
+          # shellcheck disable=SC2086 - word splitting of the argument list is intended
+          bash scripts/V49_destroy.sh $ARGS
+
+  wrong-confirmation:
+    if: github.event.inputs.confirm != 'nordvik'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Stop
+        run: |
+          echo "Nothing was deleted - type exactly: nordvik"
+          exit 1
+```
+
+### *__.gitignore (roten av repot)__*
+
+```gitignore
+# ---------------------------------------------------------------------------
+# Keys and credentials
+# ---------------------------------------------------------------------------
+*.pem
+*.ppk
+*.key
+id_rsa
+id_rsa.pub
+id_*
+.aws/
+credentials
+*accessKeys*.csv
+*_credentials.csv
+
+# ---------------------------------------------------------------------------
+# Local settings (e-mail, IP addresses, account details)
+# Patterns with **/ match in every week folder, e.g. V49_Examination/config/
+# ---------------------------------------------------------------------------
+.env
+.env.*
+*.local.*
+**/config/*.env
+!**/config/*.env.example
+
+# ---------------------------------------------------------------------------
+# Verification output (contains account ID and public IP)
+# ---------------------------------------------------------------------------
+V4*_verifiering_*.txt
+**/docs/verification-*.md
+
+# ---------------------------------------------------------------------------
+# WordPress and backups downloaded from the servers / S3
+# ---------------------------------------------------------------------------
+wp-config.php
+wp-content/
+backup/
+restore/
+*.sql
+*.sql.gz
+*.tar.gz
+
+# ---------------------------------------------------------------------------
+# Build folders from the weekly scripts
+# ---------------------------------------------------------------------------
+.v42_build/
+.v43_build/
+.v44_build/
+.v45_build/
+.v46_build/
+.v47_build/
+.v48_build/
+.v49_build/
+
+# ---------------------------------------------------------------------------
+# Logs, temporary files, Python and editors
+# ---------------------------------------------------------------------------
+*.log
+*.bak
+*.tmp
+*.swp
+__pycache__/
+*.pyc
+.venv/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+```
+
+### *__.gitattributes (roten av repot)__*
+
+```gitattributes
+# Shell scripts and YAML must keep Unix line endings (LF) - bash and CloudFormation break on CRLF
+*.sh      text eol=lf
+*.yml     text eol=lf
+*.yaml    text eol=lf
+*.env     text eol=lf
+*.example text eol=lf
+```
+
+## *__2. Dokumentation__*
+
+
+
+## *__3. Verifiering__*
+
+### *__Webbsida (via lastbalanseraren):__*
+
+![alt text](pictures/website.png)
+
+### *__Stackar (eu-north-1):__*
+
+![alt text](pictures/stacks.png)
+
+### *__Budget-stacken (us-east-1):__*
+
+![alt text](pictures/stacks_budget.png)
+
+### *__VPC (resource map):__*
+
+![alt text](pictures/vpc.png)
+
+### *__Security groups:__*
+
+![alt text](pictures/security_groups.png)
+
+### *__Security group - ALB:__*
+
+![alt text](pictures/security_group_alb.png)
+
+### *__Security group - webbservrar:__*
+
+![alt text](pictures/security_group_web.png)
+
+### *__Security group - databas:__*
+
+![alt text](pictures/security_group_db.png)
+
+### *__Security group - EFS:__*
+
+![alt text](pictures/security_group_efs.png)
+
+### *__Security group - NAT-instans:__*
+
+![alt text](pictures/security_group_nat.png)
+
+### *__Lastbalanserarens regler (wp-admin och känsliga filer):__*
+
+![alt text](pictures/alb_rules.png)
+
+### *__Databasen är inte publik:__*
+
+![alt text](pictures/rds_not_public.png)
+
+### *__Network ACL:er:__*
+
+![alt text](pictures/nacl.png)
+
+### *__Network ACL - datanivån (regler):__*
+
+![alt text](pictures/nacl_data.png)
+
+### *__Network ACL - datanivån (subnät):__*
+
+![alt text](pictures/nacl_data_2.png)
+
+### *__VPC flow logs (inställning):__*
+
+![alt text](pictures/vpc_flow_log.png)
+
+### *__VPC flow logs (avvisad trafik):__*
+
+![alt text](pictures/vpc_flow_log_2.png)
+
+### *__Anslutning till server (ingen publik IP, ingen SSH):__*
+
+![alt text](pictures/ec2_security.png)
+
+### *__Session Manager på webbserver:__*
+
+![alt text](pictures/ssm.png)
+
+### *__IAM-roller:__*
+
+![alt text](pictures/iam_roles.png)
+
+### *__Webbserverns roll:__*
+
+![alt text](pictures/iam_roles_web.png)
+
+### *__Webbserverns roll - simulering (får skriva, får inte radera):__*
+
+![alt text](pictures/iam_roles_web_2.png)
+
+### *__IT-driftens roll - trust policy (MFA och kontorsnät):__*
+
+![alt text](pictures/iam_roles_ops.png)
+
+### *__Användargrupper:__*
+
+![alt text](pictures/user_groups.png)
+
+### *__Backup-bucketens policy:__*
+
+![alt text](pictures/iam_bucket_policy.png)
+
+### *__Backuper i S3:__*
+
+![alt text](pictures/backup_db.png)
+
+### *__Livscykelregler (30 dagar):__*
+
+![alt text](pictures/backup_db_lifecycle.png)
+
+### *__Versionshantering:__*
+
+![alt text](pictures/backup_db_versioning.png)
+
+### *__EFS file system policy:__*
+
+![alt text](pictures/efs_policy.png)
+
+### *__Självläkning (Auto Scaling ersätter en osund server):__*
+
+![alt text](pictures/asg_activity.png)
+
+### *__Autoskalning vid hög CPU:__*
+
+![alt text](pictures/asg_activity_2.png)
+
+### *__Skalningspolicy och schemalagd skalning vid månadsskiftet:__*
+
+![alt text](pictures/asg_automatic_scaling.png)
+
+### *__Target group (friska servrar i två AZ):__*
+
+![alt text](pictures/target_group.png)
+
+### *__Fleet Manager (servrar hanterade av Systems Manager):__*
+
+![alt text](pictures/fleet_manager.png)
+
+### *__Automatisk patchning (State Manager):__*
+
+![alt text](pictures/state_manager_patchning.png)
+
+### *__Dashboard (testerna 12:30-16:30 UTC):__*
+
+![alt text](pictures/dashboard.png)
+
+### *__Alarm finns och fungerar:__*
+
+![alt text](pictures/all_alarms.png)
+
+De `TargetTracking-…-AlarmLow` som står i ALARM tillhör Auto Scaling-gruppens skalning, inte projektets larm. De står i ALARM när lasten är låg och gruppen redan är på minimum (2 servrar), och e-post skickas inte.
+
+### *__Larm-mejl (ALARM och OK):__*
+
+![alt text](pictures/alarm_mail.png)
+
+### *__Serverlösa kontroller (Lambda):__*
+
+![alt text](pictures/lambda.png)
+
+### *__Budget:__*
+
+![alt text](pictures/budget.png)
+
+### *__CloudTrail:__*
+
+![alt text](pictures/trail.png)
+
+### *__Lyckade workflow-körningar:__*
+
+![alt text](pictures/workflow_runs.png)
+
+### *__Validering (lint) OK:__*
+
+![alt text](pictures/lint_ok.png)
+
+### *__Environment production (endast main):__*
+
+![alt text](pictures/github_environments.png)
+
+### *__Inga hemligheter i GitHub:__*
+
+![alt text](pictures/github_secrets.png)
+
+### *__Variabler (inga AWS-nycklar, OIDC):__*
+
+![alt text](pictures/github_variables.png)
+
+### *__Miljön riven (destroy):__*
+
+![alt text](pictures/destroy.png)
+
+### *__Loggar och rapporter__*
+
+Nedan återges filerna i `docs/evidence/` i textform. Rader som är längre än 110 tecken är radbrutna för att få plats i PDF:en (indraget = fortsättning på raden ovan); originalfilerna i repot är oförändrade.
+
+### *__Resiliens- och verifieringstest, alla tester (GitHub Actions, 2026-12-03):__*
+
+*Fil: `docs/evidence/resilience-2026-12-03-1344.md`* - Körningen `V49 resilience tests` med testet *all* och databas-failover. Tider i UTC.
+
+```text
+# Resilience test report - Nordvik tenant portal
+
+Run: 2026-12-03 13:44 UTC  |  Region: eu-north-1  |  Test: all --with-db-failover
+
+| Area | Test | Result | Details |
+|---|---|---|---|
+| Backup | Database dump and file sync reached S3 | PASS | dump 21989 bytes, 0 min old; files 0 min old |
+| Alarm | nordvik-web-memory-high | PASS | ALARM at 2026-12-03T13:47:14.278000+00:00, about 1 min after the
+    stress started |
+| Alarm | nordvik-web-disk-high | PASS | ALARM at 2026-12-03T13:47:13.652000+00:00, about 1 min after the
+    stress started |
+| Alarm | nordvik-web-cpu-high | PASS | ALARM at 2026-12-03T13:48:37.465000+00:00, about 3 min after the
+    stress started |
+| Alarm | memory stress on the server (own measurement) | INFO | 13:48:51 used(available) 89.7% used(agent)
+    72.5% available 94 MB held 416 MB |
+| Scaling | Month-end peak (120 visitors, think 5s): portal served them (< 5 % errors) | PASS | 12403
+    requests, 0.0 % errors, avg 0.79s; servers 2 -> max 3 |
+| Scaling | Stress (120 visitors without pause): Auto Scaling added servers | PASS | 3 -> max 5 servers; 0.9 %
+    errors, avg 1.99s, codes: 200:42986 500:385 000:20  |
+| Self-healing | Crashed Apache restarted automatically (systemd) | PASS | back after 6 s, target still
+    healthy |
+| Self-healing | ALB took the failing server out of service (<= 2 min) | PASS | i-02c6cdb78bad2be23 unhealthy
+    after 44 s |
+| Self-healing | Auto Scaling replaced the failing server (<= 15 min) | PASS | replacement i-07ee1d04ffee05bad
+    healthy after 2 min 25 s |
+| Self-healing | Portal answered during the failure (>= 95 %) | PASS | 100.00 % of 57 probes |
+| Availability | Portal answered while eu-north-1a was lost (>= 90 %) | PASS | 94.12 % of 51 probes |
+| Availability | Database failed over to the standby AZ | PASS | eu-north-1a -> eu-north-1b |
+| Availability | Servers back in both AZs and healthy after the test | PASS | 2 AZs, 3 healthy targets |
+| Verify | All configuration checks after the tests | PASS | see verification report |
+
+**Summary:** all tests passed.
+```
+
+### *__Verifieringsrapport (miljön före ombyggnaden från grunden, 2026-12-02):__*
+
+*Fil: `docs/evidence/verification-2026-12-02.md`* - Konfigurationskontrollerna från `V49_verify.sh`, körda mot miljön innan den revs och byggdes upp igen. Den kompletta verifieringen efter ombyggnaden ingår i resilienstestet ovan. Tider i UTC.
+
+```text
+# Verification report - Nordvik tenant portal
+
+Run: 2026-12-02 12:03 UTC  |  Region: eu-north-1  |  Account: (redacted)  |  Run by: GitHub Actions
+
+| Part | Check | Result | Details |
+|---|---|---|---|
+| IaC | All CloudFormation stacks deployed | PASS | 8 stacks complete |
+| IaC | Region is eu-north-1 (data in Sweden) | PASS | eu-north-1 |
+| D1 Compute | Portal start page answers | PASS | HTTP 200 |
+| D1 Compute | Health endpoint answers | PASS | HTTP 200 |
+| D1 Compute | IMDSv2 required on web servers | PASS | HttpTokens: required required |
+| D3 Network | wp-config.php is never served | PASS | HTTP 404 |
+| D3 Network | wp-admin reachable from your IP (20.221.60.200/32) only if inside ADMIN_CIDR | PASS | HTTP 403
+    |
+| D3 Network | Web servers have no public IP | PASS | public IPs: none |
+| D3 Network | No SSH and no open ingress behind the ALB | PASS | no port 22 and no 0.0.0.0/0 ingress behind
+    the ALB |
+| D3 Network | Data tier has no route to the internet | PASS | default routes in data tier: 0 |
+| D3 Network | Database is not publicly accessible | PASS | PubliclyAccessible=False |
+| D4 Storage | Database storage encrypted | PASS | StorageEncrypted=True |
+| D4 Storage | Database Multi-AZ matches DB_MULTI_AZ=true | PASS | MultiAZ=True |
+| D4 Storage | Backup bucket private and versioned | PASS | nordvik-backup-03timnor-01 public-block=[True
+    True  True  True] versioning=Enabled |
+| D4 Storage | Database dumps expire after 30 days | PASS | db dumps expire after 30 days |
+| D6 Scaling | Web servers in at least two AZs | PASS | AZs: eu-north-1a eu-north-1b  |
+| D6 Scaling | At least two healthy targets behind the ALB | PASS | healthy targets: 2 |
+| D2 IAM | Web role may write backups | PASS | nordvik-web-role s3:PutObject -> allowed |
+| D2 IAM | Web role may NOT delete backups | PASS | nordvik-web-role s3:DeleteObject -> explicitDeny |
+| D2 IAM | Consultant may list instances | PASS | nordvik-consultant-readonly ec2:DescribeInstances -> allowed
+    |
+| D2 IAM | Consultant may read logs | PASS | nordvik-consultant-readonly logs:FilterLogEvents -> allowed |
+| D2 IAM | Consultant may NOT read backup data | PASS | nordvik-consultant-readonly s3:GetObject ->
+    explicitDeny |
+| D2 IAM | Consultant may NOT stop instances | PASS | nordvik-consultant-readonly ec2:StopInstances ->
+    implicitDeny |
+| D2 IAM | IT operations may manage instances | PASS | nordvik-it-ops-admin ec2:StopInstances -> allowed |
+| D7 Monitoring | Memory metric from CloudWatch agent | PASS | CWAgent/mem_used_percent series: 27 |
+| D7 Monitoring | Disk metric from CloudWatch agent | PASS | CWAgent/disk_used_percent series: 27 |
+| D7 Monitoring | Alarm nordvik-web-cpu-high exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-web-memory-high exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-web-disk-high exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-db-cpu-high exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-db-disk-high exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-portal-unavailable exists | PASS | state OK |
+| D7 Monitoring | Alarm nordvik-backup-stale exists | PASS | state ALARM |
+| D7 Monitoring | Alert e-mail subscription confirmed | PASS | unconfirmed subscriptions: 0 |
+| Cost | Monthly budget with alerts | PASS | limit 120.0 USD |
+
+**Summary:** 35 passed, 0 failed.
+```
+
+### *__Auto Scaling-aktivitet (skalning, AZ-bortfall och självläkning):__*
+
+*Fil: `docs/evidence/asg-activity.txt`* - Senaste händelsen först. Tider i UTC (svensk tid = UTC+1).
+
+```text
+2026-12-03T14:47:53.275000+00:00  Successful  Terminating EC2 instance: i-0af260475b268b03e  At
+    2026-12-03T14:47:39Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 2.  At
+    2026-12-03T14:47:53Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 3 to 2.  At 2026-12-03T14:47:53Z instance i-0af260475b268b03e
+    was selected for termination.
+2026-12-03T14:42:42.154000+00:00  Successful  Terminating EC2 instance: i-079c69611805d5cd5  At
+    2026-12-03T14:42:29Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 4 to 3.  At
+    2026-12-03T14:42:41Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 4 to 3.  At 2026-12-03T14:42:42Z instance i-079c69611805d5cd5
+    was selected for termination.
+2026-12-03T14:37:20.715000+00:00  Successful  Terminating EC2 instance: i-07e933f0eceb449da  At
+    2026-12-03T14:37:08Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 5 to 4.  At
+    2026-12-03T14:37:20Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 5 to 4.  At 2026-12-03T14:37:20Z instance i-07e933f0eceb449da
+    was selected for termination.
+2026-12-03T14:28:17.795000+00:00  Successful  Terminating EC2 instance: i-0f3f4845b3c3545b1  At
+    2026-12-03T14:28:17Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 6 to 5.  At 2026-12-03T14:28:17Z instance i-0f3f4845b3c3545b1
+    was selected for termination.
+2026-12-03T14:28:06.853000+00:00  Successful  Terminating EC2 instance: i-04b6c2ec0d34342da  At
+    2026-12-03T14:27:56Z instances were launched to balance instances in zones  eu-north-1b eu-north-1a with
+    other zones resulting in more than desired number of instances in the group.  At 2026-12-03T14:28:06Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T14:28:06Z instance i-04b6c2ec0d34342da was selected for
+    termination.
+2026-12-03T14:27:57.832000+00:00  Successful  Launching a new EC2 instance: i-079c69611805d5cd5  At
+    2026-12-03T14:27:48Z a user request added the zones eu-north-1a to this AutoScalingGroup and the group may
+    require rebalancing.  At 2026-12-03T14:27:55Z availability zones  eu-north-1b eu-north-1a had  5 0
+    instances respectively. An instance was launched to aid in balancing the group's zones.
+2026-12-03T14:27:57.832000+00:00  Successful  Launching a new EC2 instance: i-09146fc07fb96a04a  At
+    2026-12-03T14:27:48Z a user request added the zones eu-north-1a to this AutoScalingGroup and the group may
+    require rebalancing.  At 2026-12-03T14:27:55Z availability zones  eu-north-1b eu-north-1a had  5 0
+    instances respectively. An instance was launched to aid in balancing the group's zones.
+2026-12-03T14:25:45.111000+00:00  Successful  Terminating EC2 instance: i-0f03cbfa962274629  At
+    2026-12-03T14:25:34Z instances were launched to compensate for instances in  invalid availability zones
+    eu-north-1a resulting in more than desired number of instances in the group.  At 2026-12-03T14:25:44Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 5.  At 2026-12-03T14:25:45Z instance i-0a7bddfe7c332dc3c was selected for
+    termination.  At 2026-12-03T14:25:45Z instance i-0f03cbfa962274629 was selected for termination.
+2026-12-03T14:25:45.037000+00:00  Successful  Terminating EC2 instance: i-0a7bddfe7c332dc3c  At
+    2026-12-03T14:25:34Z instances were launched to compensate for instances in  invalid availability zones
+    eu-north-1a resulting in more than desired number of instances in the group.  At 2026-12-03T14:25:44Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 5.  At 2026-12-03T14:25:45Z instance i-0a7bddfe7c332dc3c was selected for
+    termination.  At 2026-12-03T14:25:45Z instance i-0f03cbfa962274629 was selected for termination.
+2026-12-03T14:25:36.108000+00:00  Successful  Launching a new EC2 instance: i-0af260475b268b03e  At
+    2026-12-03T14:25:34Z a user request removed the zones eu-north-1a from this AutoScalingGroup making them
+    invalid.  At 2026-12-03T14:25:34Z invalid availability zones  eu-north-1a had  2 instances respectively.
+    An instance was launched to aid in  migrating instances from these zones to valid ones.
+2026-12-03T14:25:36.108000+00:00  Successful  Launching a new EC2 instance: i-07e933f0eceb449da  At
+    2026-12-03T14:25:34Z a user request removed the zones eu-north-1a from this AutoScalingGroup making them
+    invalid.  At 2026-12-03T14:25:34Z invalid availability zones  eu-north-1a had  2 instances respectively.
+    An instance was launched to aid in  migrating instances from these zones to valid ones.
+2026-12-03T14:23:34.425000+00:00  Successful  Launching a new EC2 instance: i-07ee1d04ffee05bad  At
+    2026-12-03T14:23:32Z an instance was launched in response to an unhealthy instance needing to be replaced.
+2026-12-03T14:23:32.589000+00:00  Successful  Terminating EC2 instance: i-02c6cdb78bad2be23  At
+    2026-12-03T14:23:32Z an instance was taken out of service in response to an ELB system health check
+    failure.
+2026-12-03T14:08:32.749000+00:00  Successful  Launching a new EC2 instance: i-0a7bddfe7c332dc3c  At
+    2026-12-03T14:08:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 5.  At
+    2026-12-03T14:08:30Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 3 to 5.
+2026-12-03T14:08:32.555000+00:00  Successful  Launching a new EC2 instance: i-04b6c2ec0d34342da  At
+    2026-12-03T14:08:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 5.  At
+    2026-12-03T14:08:30Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 3 to 5.
+2026-12-03T13:57:31.407000+00:00  Successful  Launching a new EC2 instance: i-0f3f4845b3c3545b1  At
+    2026-12-03T13:57:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 2 to 3.  At
+    2026-12-03T13:57:29Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 2 to 3.
+2026-12-03T13:40:28.147000+00:00  Successful  Terminating EC2 instance: i-01726ed7770e453f3  At
+    2026-12-03T13:40:20Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 2.  At
+    2026-12-03T13:40:28Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 3 to 2.  At 2026-12-03T13:40:28Z instance i-01726ed7770e453f3
+    was selected for termination.
+2026-12-03T13:35:16.730000+00:00  Successful  Terminating EC2 instance: i-00f7dde704deac4b3  At
+    2026-12-03T13:35:08Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 4 to 3.  At
+    2026-12-03T13:35:16Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 4 to 3.  At 2026-12-03T13:35:16Z instance i-00f7dde704deac4b3
+    was selected for termination.
+2026-12-03T13:29:25.323000+00:00  Successful  Terminating EC2 instance: i-0c85160963d08477a  At
+    2026-12-03T13:29:15Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 5 to 4.  At
+    2026-12-03T13:29:24Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 5 to 4.  At 2026-12-03T13:29:25Z instance i-0c85160963d08477a
+    was selected for termination.
+2026-12-03T13:24:23.772000+00:00  Successful  Terminating EC2 instance: i-0e62330c430274327  At
+    2026-12-03T13:24:15Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmLow-67fe0d2e-e948-4fd3-aad5-524f6cea2024 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 6 to 5.  At
+    2026-12-03T13:24:23Z an instance was taken out of service in response to a difference between desired and
+    actual capacity, shrinking the capacity from 6 to 5.  At 2026-12-03T13:24:23Z instance i-0e62330c430274327
+    was selected for termination.
+2026-12-03T13:18:42.116000+00:00  Successful  Terminating EC2 instance: i-0070b8e7f59e6324b  At
+    2026-12-03T13:18:31Z instances were launched to balance instances in zones  eu-north-1b eu-north-1a with
+    other zones resulting in more than desired number of instances in the group.  At 2026-12-03T13:18:42Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:18:42Z instance i-0070b8e7f59e6324b was selected for
+    termination.
+2026-12-03T13:18:33.217000+00:00  Successful  Launching a new EC2 instance: i-00f7dde704deac4b3  At
+    2026-12-03T13:18:31Z availability zones  eu-north-1b eu-north-1a had  4 2 instances respectively. An
+    instance was launched to aid in balancing the group's zones.
+2026-12-03T13:18:20.683000+00:00  Successful  Terminating EC2 instance: i-08627fbc6a5057247  At
+    2026-12-03T13:18:09Z instances were launched to balance instances in zones  eu-north-1b eu-north-1a with
+    other zones resulting in more than desired number of instances in the group.  At 2026-12-03T13:18:20Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:18:20Z instance i-08627fbc6a5057247 was selected for
+    termination.
+2026-12-03T13:18:11.660000+00:00  Successful  Launching a new EC2 instance: i-0f03cbfa962274629  At
+    2026-12-03T13:18:09Z availability zones  eu-north-1b eu-north-1a had  5 1 instances respectively. An
+    instance was launched to aid in balancing the group's zones.
+2026-12-03T13:17:59.278000+00:00  Successful  Terminating EC2 instance: i-0c30cf24d0b024e39  At
+    2026-12-03T13:17:48Z instances were launched to balance instances in zones  eu-north-1b eu-north-1a with
+    other zones resulting in more than desired number of instances in the group.  At 2026-12-03T13:17:58Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:17:59Z instance i-0c30cf24d0b024e39 was selected for
+    termination.
+2026-12-03T13:17:50.373000+00:00  Successful  Launching a new EC2 instance: i-0e62330c430274327  At
+    2026-12-03T13:17:38Z a user request added the zones eu-north-1a to this AutoScalingGroup and the group may
+    require rebalancing.  At 2026-12-03T13:17:48Z availability zones  eu-north-1b eu-north-1a had  6 0
+    instances respectively. An instance was launched to aid in balancing the group's zones.
+2026-12-03T13:12:06.692000+00:00  Successful  Terminating EC2 instance: i-04042f4717aec87ff  At
+    2026-12-03T13:11:56Z instances were launched to compensate for instances in  invalid availability zones
+    eu-north-1a resulting in more than desired number of instances in the group.  At 2026-12-03T13:12:06Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:12:06Z instance i-04042f4717aec87ff was selected for
+    termination.
+2026-12-03T13:11:57.663000+00:00  Successful  Launching a new EC2 instance: i-02c6cdb78bad2be23  At
+    2026-12-03T13:11:55Z invalid availability zones  eu-north-1a had  1 instances respectively. An instance
+    was launched to aid in  migrating instances from these zones to valid ones.
+2026-12-03T13:11:45.352000+00:00  Successful  Terminating EC2 instance: i-0be710349a64aa88d  At
+    2026-12-03T13:11:34Z instances were launched to compensate for instances in  invalid availability zones
+    eu-north-1a resulting in more than desired number of instances in the group.  At 2026-12-03T13:11:45Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:11:45Z instance i-0be710349a64aa88d was selected for
+    termination.
+2026-12-03T13:11:36.238000+00:00  Successful  Launching a new EC2 instance: i-0c30cf24d0b024e39  At
+    2026-12-03T13:11:34Z invalid availability zones  eu-north-1a had  2 instances respectively. An instance
+    was launched to aid in  migrating instances from these zones to valid ones.
+2026-12-03T13:11:23.920000+00:00  Successful  Terminating EC2 instance: i-0f7ddbed2be29e20f  At
+    2026-12-03T13:11:12Z instances were launched to compensate for instances in  invalid availability zones
+    eu-north-1a resulting in more than desired number of instances in the group.  At 2026-12-03T13:11:23Z an
+    instance was taken out of service in response to a difference between desired and actual capacity,
+    shrinking the capacity from 7 to 6.  At 2026-12-03T13:11:23Z instance i-0f7ddbed2be29e20f was selected for
+    termination.
+2026-12-03T13:11:14.821000+00:00  Successful  Launching a new EC2 instance: i-01726ed7770e453f3  At
+    2026-12-03T13:11:00Z a user request removed the zones eu-north-1a from this AutoScalingGroup making them
+    invalid.  At 2026-12-03T13:11:12Z invalid availability zones  eu-north-1a had  3 instances respectively.
+    An instance was launched to aid in  migrating instances from these zones to valid ones.
+2026-12-03T13:03:33.463000+00:00  Successful  Launching a new EC2 instance: i-0c85160963d08477a  At
+    2026-12-03T13:03:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 5 to 6.  At
+    2026-12-03T13:03:31Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 5 to 6.
+2026-12-03T12:57:32.127000+00:00  Successful  Launching a new EC2 instance: i-0070b8e7f59e6324b  At
+    2026-12-03T12:57:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 5.  At
+    2026-12-03T12:57:30Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 3 to 5.
+2026-12-03T12:57:32.060000+00:00  Successful  Launching a new EC2 instance: i-04042f4717aec87ff  At
+    2026-12-03T12:57:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 3 to 5.  At
+    2026-12-03T12:57:30Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 3 to 5.
+2026-12-03T12:46:30.500000+00:00  Successful  Launching a new EC2 instance: i-0f7ddbed2be29e20f  At
+    2026-12-03T12:46:23Z a monitor alarm
+    TargetTracking-nordvik-web-asg-AlarmHigh-c6f85313-a73a-4b2b-9ec2-b6efc71d6569 in state ALARM triggered
+    policy nordvik-app-CpuTargetTrackingPolicy-RcuSyoBfuBWN changing the desired capacity from 2 to 3.  At
+    2026-12-03T12:46:28Z an instance was started in response to a difference between desired and actual
+    capacity, increasing the capacity from 2 to 3.
+2026-12-03T11:53:07.151000+00:00  Successful  Launching a new EC2 instance: i-0be710349a64aa88d  At
+    2026-12-03T11:52:55Z a user request update of AutoScalingGroup constraints to min: 2, max: 6, desired: 2
+    changing the desired capacity from 0 to 2.  At 2026-12-03T11:53:05Z an instance was started in response to
+    a difference between desired and actual capacity, increasing the capacity from 0 to 2.
+2026-12-03T11:53:07.092000+00:00  Successful  Launching a new EC2 instance: i-08627fbc6a5057247  At
+    2026-12-03T11:52:55Z a user request update of AutoScalingGroup constraints to min: 2, max: 6, desired: 2
+    changing the desired capacity from 0 to 2.  At 2026-12-03T11:53:05Z an instance was started in response to
+    a difference between desired and actual capacity, increasing the capacity from 0 to 2.
+```
+
+### *__Larmhistorik:__*
+
+*Fil: `docs/evidence/alarm-history.txt`* - Tider i svensk tid (+01:00). Historiken omfattar alla testkörningar sedan 1 december; testerna i rapporten ovan motsvarar raderna från 3 december.
+
+```text
+2026-12-03T15:19:37.466000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-03T15:06:37.467000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-03T15:04:37.466000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-03T14:48:37.465000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-03T14:08:37.467000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-03T13:55:37.466000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-03T13:53:37.468000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-03T13:37:37.467000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-03T12:55:37.468000+01:00  nordvik-web-cpu-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-02T19:33:48.364000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T19:16:48.363000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T19:14:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T18:58:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T16:48:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T16:32:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T16:09:48.370000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T15:54:48.367000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T15:53:48.364000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T15:38:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T15:13:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T14:57:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T14:32:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T14:26:48.364000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T14:01:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T13:45:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T13:25:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-02T13:09:48.366000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-02T12:50:48.365000+01:00  nordvik-web-cpu-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-01T21:15:41.068000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T20:59:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T20:39:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T20:23:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T19:41:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T19:26:41.070000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T18:04:41.066000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T17:49:41.066000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T17:11:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T17:06:41.111000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T16:56:41.066000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T16:48:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T16:46:41.067000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T16:17:41.066000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T15:46:41.068000+01:00  nordvik-web-cpu-high  Alarm updated from ALARM to OK
+2026-12-01T15:29:41.066000+01:00  nordvik-web-cpu-high  Alarm updated from OK to ALARM
+2026-12-01T14:36:41.065000+01:00  nordvik-web-cpu-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-03T15:32:14.283000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T15:29:14.272000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T15:16:14.275000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T15:12:14.267000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T15:05:14.271000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T14:47:14.278000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T14:25:14.269000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T14:21:14.270000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T14:19:14.271000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T14:14:14.265000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T14:11:14.268000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T14:07:14.268000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T14:05:14.265000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T14:01:14.270000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T13:52:14.266000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-03T13:37:14.272000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-03T12:56:14.265000+01:00  nordvik-web-memory-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-02T19:47:25.490000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T19:43:25.492000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T19:41:25.490000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T19:37:25.490000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T19:26:25.486000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T19:21:25.486000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T19:15:25.495000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T18:57:25.494000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T17:06:25.486000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T17:01:25.497000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T16:48:25.497000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T16:37:25.491000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T16:14:25.490000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T16:12:29.874000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T16:09:29.375000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T15:37:29.372000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T15:16:54.176000+01:00  nordvik-web-memory-high  Alarm updated from ALARM to OK
+2026-12-02T15:15:42.161000+01:00  nordvik-web-memory-high  Alarm updated from OK to ALARM
+2026-12-02T12:49:47.979000+01:00  nordvik-web-memory-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-01T14:36:14.906000+01:00  nordvik-web-memory-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-03T15:06:13.648000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-03T14:47:13.652000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-03T13:55:13.655000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-03T13:37:13.650000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-03T12:56:13.644000+01:00  nordvik-web-disk-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-02T19:16:34.028000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-02T18:57:34.029000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-02T16:12:34.034000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-02T15:37:34.030000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-02T15:15:34.031000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-02T14:57:34.040000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-02T14:31:34.025000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-02T14:25:34.029000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-02T13:27:34.035000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-02T13:08:34.029000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-02T12:50:34.032000+01:00  nordvik-web-disk-high  Alarm updated from INSUFFICIENT_DATA to OK
+2026-12-01T20:41:57.468000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-01T20:23:57.459000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-01T19:44:57.457000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-01T19:25:57.456000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-01T18:07:57.467000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-01T17:48:57.455000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-01T15:48:56.560000+01:00  nordvik-web-disk-high  Alarm updated from ALARM to OK
+2026-12-01T15:29:56.562000+01:00  nordvik-web-disk-high  Alarm updated from OK to ALARM
+2026-12-01T14:36:56.560000+01:00  nordvik-web-disk-high  Alarm updated from INSUFFICIENT_DATA to OK
+```
+
+### *__RDS-händelser (Multi-AZ och failover):__*
+
+*Fil: `docs/evidence/rds-events.txt`* - Tider i UTC.
+
+```text
+2026-12-02T15:48:19.864000+00:00  Multi-AZ instance failover started. 
+2026-12-02T15:48:31.726000+00:00  DB instance restarted
+2026-12-02T15:49:04.549000+00:00  The user requested a failover of the DB instance.
+2026-12-02T15:49:04.549000+00:00  Multi-AZ instance failover completed
+2026-12-02T18:32:46.146000+00:00  Multi-AZ instance failover started. 
+2026-12-02T18:32:58.229000+00:00  DB instance restarted
+2026-12-02T18:33:31.054000+00:00  The user requested a failover of the DB instance.
+2026-12-02T18:33:31.054000+00:00  Multi-AZ instance failover completed
+2026-12-02T19:15:17.613000+00:00  DB instance shutdown
+2026-12-02T19:22:16.594000+00:00  DB instance deleted
+2026-12-03T11:32:54.308000+00:00  DB instance restarted
+2026-12-03T11:34:18.351000+00:00  DB instance created
+2026-12-03T11:34:22.979000+00:00  DB instance shutdown
+2026-12-03T11:34:33.857000+00:00  DB instance restarted
+2026-12-03T11:35:13.746000+00:00  CloudWatch Logs Export enabled for logs [error, slowquery]
+2026-12-03T11:36:14.771000+00:00  Applying modification to convert to a Multi-AZ DB Instance
+2026-12-03T11:42:56.813000+00:00  Finished applying modification to convert to a Multi-AZ DB Instance
+2026-12-03T11:44:09.771000+00:00  Backing up DB instance
+2026-12-03T11:46:42.219000+00:00  Finished DB Instance backup
+2026-12-03T13:11:07.703000+00:00  Multi-AZ instance failover started. 
+2026-12-03T13:11:20.311000+00:00  DB instance restarted
+2026-12-03T13:11:51.605000+00:00  Multi-AZ instance failover completed
+2026-12-03T13:11:51.606000+00:00  The user requested a failover of the DB instance.
+2026-12-03T14:25:47.244000+00:00  Multi-AZ instance failover started. 
+2026-12-03T14:26:00.425000+00:00  DB instance restarted
+2026-12-03T14:26:22.146000+00:00  Multi-AZ instance failover completed
+2026-12-03T14:26:22.146000+00:00  The user requested a failover of the DB instance.
+```
+
+### *__Förfrågningar per server (lastbalansering):__*
+
+*Fil: `docs/evidence/alb-requests-per-server.txt`*
+
+```text
+instance  i-0be710349a64aa88d
+requests  17330
+instance  i-02c6cdb78bad2be23
+requests  17062
+instance  i-0f03cbfa962274629
+requests  16264
+instance  i-08627fbc6a5057247
+requests  15941
+instance  i-0f3f4845b3c3545b1
+requests  12983
+instance  i-0f7ddbed2be29e20f
+requests  12026
+instance  i-0a7bddfe7c332dc3c
+requests  4909
+instance  i-0070b8e7f59e6324b
+requests  4790
+instance  i-04b6c2ec0d34342da
+requests  4693
+instance  i-04042f4717aec87ff
+requests  4508
+instance  i-0c85160963d08477a
+requests  102
+instance  i-07ee1d04ffee05bad
+requests  23
+instance  i-01726ed7770e453f3
+requests  19
+instance  i-0c30cf24d0b024e39
+requests  17
+instance  i-09146fc07fb96a04a
+requests  8
+instance  i-07e933f0eceb449da
+requests  5
+instance  i-0af260475b268b03e
+requests  5
+instance  i-079c69611805d5cd5
+requests  2
+instance  i-00f7dde704deac4b3
+requests  2
+instance  i-0e62330c430274327
+requests  1
+```
+
+### *__Backuper i S3:__*
+
+*Fil: `docs/evidence/backup-objects.txt`*
+
+```text
+2026-12-03 13:34:24   21.5 KiB db/2026-12-03/wordpress-20261203T123422Z.sql.gz
+2026-12-03 14:45:09   21.5 KiB db/2026-12-03/wordpress-20261203T134507Z.sql.gz
+```
+
+### *__Lyckade GitHub Actions-körningar:__*
+
+*Fil: `docs/evidence/github-runs.txt`* - Tider i UTC.
+
+```text
+2026-12-03T17:41  V49 deploy  (workflow_dispatch)  V49 deploy
+2026-12-03T17:39  V49 validate  (push)  pass DB memory threshold explicitly (cloudformation deploy keeps old …
+2026-12-03T17:17  V49 deploy  (workflow_dispatch)  V49 deploy
+2026-12-03T17:16  V49 validate  (push)  verifications
+2026-12-03T17:15  V49 validate  (push)  V49: split memory/disk dashboard widget, tune DB memory alarm to 64
+    MiB
+2026-12-03T13:43  V49 resilience tests  (workflow_dispatch)  V49 resilience tests
+2026-12-03T13:28  V49 validate  (push)  V49: tests only use healthy servers; self-healing test
+2026-12-03T12:02  V49 verify  (workflow_dispatch)  V49 verify
+2026-12-02T19:09  V49 destroy  (workflow_dispatch)  V49 destroy
+2026-12-02T17:53  V49 resilience tests  (workflow_dispatch)  V49 resilience tests
+2026-12-02T17:51  V49 validate  (push)  alarm test starts from a clean state
+2026-12-02T14:34  V49 resilience tests  (workflow_dispatch)  V49 resilience tests
+2026-12-02T14:23  V49 deploy  (workflow_dispatch)  V49 deploy
+2026-12-02T14:20  V49 validate  (push)  memory alarm on mem_available_percent (kernel view)
+2026-12-02T13:53  V49 resilience tests  (workflow_dispatch)  V49 resilience tests
+2026-12-02T13:51  V49 validate  (push)  alarm test no longer exits early when an alarm does not fire
+2026-12-02T13:18  V49 validate  (push)  memory test logs both formulas, report includes server log
+2026-12-02T12:02  V49 deploy  (workflow_dispatch)  V49 deploy
+2026-12-02T11:59  V49 verify  (workflow_dispatch)  V49 verify
+2026-12-01T20:58  V49 destroy  (workflow_dispatch)  V49 destroy
+2026-12-01T20:56  V49 validate  (push)  adaptive memory stress in its own systemd unit
+2026-12-01T19:17  V49 validate  (push)  latest resilience test scripts (memory test without swap)
+2026-12-01T18:11  V49 validate  (push)  alarm test watches all alarms in parallel via alarm history
+2026-12-01T17:11  V49 validate  (push)  fix
+2026-12-01T16:35  V49 deploy  (workflow_dispatch)  V49 deploy
+2026-12-01T16:25  V49 validate  (push)  reliable memory/disk alarms, hardened PHP-FPM, realistic load test
+2026-12-01T14:25  V49 validate  (push)  V49: make resilience test executable
+2026-12-01T14:24  V49 validate  (push)  call scripts via bash, safe summary steps
+2026-12-01T14:18  V49 validate  (push)  shellcheck fixes in test scripts
+2026-12-01T14:07  V49 verify  (workflow_dispatch)  V49 verify
+2026-12-01T13:53  V49 validate  (push)  under construction front page, keep site out of search engines
+2026-12-01T13:27  V49 validate  (push)  consistent PHP-FPM pool settings, service logs on failure
+2026-12-01T13:07  V49 validate  (push)  install WordPress from tarball (no PHP zip extension on AL2023)
+2026-12-01T12:52  V49 validate  (push)  EFS root access for bootstrap, upload bootstrap log on failure
+2026-12-01T12:17  V49 validate  (push)  RDS backup retention 1 day (Free plan)
+2026-12-01T12:05  V49 validate  (push)  MariaDB 11 parameter names, clean leftover backup bucket
+2026-12-01T11:50  V49 validate  (push)  free Tier eligible NAT instance, auto-clean failed stacks
+2026-12-01T11:33  V49 validate  (push)  trust GitHub immutable-ID OIDC subject
+2026-11-30T13:36  V49 validate  (push)  new workflows added
+2026-11-30T13:21  V49 validate  (push)  script and template fixes
+```
