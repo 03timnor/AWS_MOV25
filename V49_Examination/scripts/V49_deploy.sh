@@ -37,7 +37,9 @@ stack_parameters() {
            "WordPressVersion=$WORDPRESS_VERSION EnableWaf=$ENABLE_WAF" \
            "CertificateArn=$CERTIFICATE_ARN DomainName=$DOMAIN_NAME" ;;
     monitoring)
-      echo "ProjectName=$PROJECT" ;;
+      # Passed explicitly: "cloudformation deploy" keeps a stack's previous parameter values,
+      # so a changed template default alone would never reach an existing stack.
+      echo "ProjectName=$PROJECT DbFreeMemoryThresholdBytes=${DB_FREE_MEMORY_THRESHOLD_BYTES:-67108864}" ;;
     github)
       echo "ProjectName=$PROJECT GitHubOwner=$GITHUB_OWNER GitHubRepo=$GITHUB_REPO CreateOidcProvider=$CREATE_OIDC_PROVIDER" \
            "GitHubOwnerId=$GITHUB_OWNER_ID GitHubRepoId=$GITHUB_REPO_ID" ;;
