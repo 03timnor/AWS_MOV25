@@ -5500,11 +5500,11 @@ desktop.ini
 
 ### *__Alarm finns och fungerar:__*
 
-![alt text](pictures/all_alarms.png)
+![alt text](pictures/alarms.png)
 
 De `TargetTracking-…-AlarmLow` som står i ALARM tillhör Auto Scaling-gruppens skalning, inte projektets larm. De står i ALARM när lasten är låg och gruppen redan är på minimum (2 servrar), och e-post skickas inte.
 
-### *__Larm-mejl (ALARM och OK):__*
+### *__Larm-mail (ALARM och OK):__*
 
 ![alt text](pictures/alarm_mail.png)
 
