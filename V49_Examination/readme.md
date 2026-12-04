@@ -5358,8 +5358,8 @@ Hela miljön skapas från nio CloudFormation-mallar i `infra/` med `scripts/V49_
  
 | Behövs | Till |
 |---|---|
-| AWS CLI v2 med administratörsbehörighet | alla skript |
-| Bash (Git Bash på Windows) | alla skript |
+| AWS CLI v2 med administratörsbehörighet | alla script |
+| Bash (Git Bash på Windows) | alla script |
 | `cfn-lint` och `shellcheck` (valfritt) | `V49_validate.sh` – hoppas över om de saknas |
 | GitHub CLI `gh` (valfritt) | hämta rapporter och körningar från GitHub |
  
@@ -5377,9 +5377,9 @@ Fyll i `ALERT_EMAIL` (driftmailet). `ADMIN_CIDR` kan lämnas tom – då använd
  
 Mallarna i `infra/` körs inte var för sig. `V49_deploy.sh` driftsätter dem med `aws cloudformation deploy` i rätt ordning (08 → 00 → 06), med parametrar från `config/nordvik.env`. Budgetmallen deployas till us-east-1, alla andra till eu-north-1. En mall som inte har ändrats lämnas orörd.
  
-#### *__Skripten__*
+#### *__Scripten__*
  
-| Skript | Kommando | När |
+| Script | Kommando | När |
 |---|---|---|
 | `V49_validate.sh` | `bash scripts/V49_validate.sh` (`--offline` utan AWS) | före varje deploy |
 | `V49_deploy.sh` | `bash scripts/V49_deploy.sh` – alla stackar · `bash scripts/V49_deploy.sh app monitoring` – bara de angivna · `bash scripts/V49_deploy.sh github` – GitHub-rollen (en gång) | bygga eller uppdatera miljön |
@@ -5393,7 +5393,7 @@ Mallarna i `infra/` körs inte var för sig. `V49_deploy.sh` driftsätter dem me
 | `V49_create-iam-users.sh` | `bash scripts/V49_create-iam-users.sh it-ops anna.lind erik.berg` · `… consultant konsult.namn` | när personerna ska ha åtkomst |
 | `V49_set-admin-cidr.sh` | `bash scripts/V49_set-admin-cidr.sh` – egen IP · `bash scripts/V49_set-admin-cidr.sh 198.51.100.0/24` – kontorsnätet | när IP:n ändras, och vid överlämning |
 | `V49_destroy.sh` | `bash scripts/V49_destroy.sh` (frågar om bekräftelse) · `--delete-snapshots` raderar även sista RDS-snapshoten | riva miljön |
-| `V49_lib.sh` | körs inte själv – läses in av de andra skripten | – |
+| `V49_lib.sh` | körs inte själv – läses in av de andra scripten | – |
  
 #### *__GitHub Actions (förberedelse en gång)__*
  
@@ -5420,6 +5420,14 @@ Manuella workflows startas under __Actions → workflow → Run workflow__.
 #### *__Vanlig ordning__*
  
 1. `validate` → 2. `deploy` → 3. bekräfta SNS-mailet → 4. `verify` → 5. `resilience tests` → 6. `destroy` när miljön inte behövs.
+ 
+> *__OBS – labbmiljön byggdes och revs via GitHub Actions.__*
+> Under labbet driftsattes, verifierades, testades och revs miljön med workflows (`V49 deploy`, `V49 verify`,
+> `V49 resilience tests` och `V49 destroy`). Undantaget är GitHub-stacken `nordvik-github` (OIDC-providern och
+> `nordvik-github-deploy-role`), som skapades och raderades lokalt från VS Code (Git Bash) med
+> `bash scripts/V49_deploy.sh github` respektive `bash scripts/V49_destroy.sh`. Det går inte att göra från GitHub:
+> workflows loggar in i AWS med just den rollen, så den måste finnas innan första körningen, och en roll kan inte
+> radera sig själv medan den används. Därför kör `V49 destroy` med `--keep-github` och lämnar stacken kvar.
  
 ### *__Centrala AWS-tjänster__*
  
@@ -5660,7 +5668,7 @@ __Kapacitetsberäkning:__ en t3.micro klarar cirka 30 samtidiga besökare under 
 | Lagring | 20 GiB gp3, växer automatiskt till 50 GiB, krypterad i vila |
 | Placering | __Multi-AZ__ (standby i den andra AZ:n), subnet group data-a + data-b, ej publik, db-sg, port 3306 |
 | Databas / användare | `wordpress` · masteranvändare `nordvikdbadmin` |
-| Lösenord | genereras av Secrets Manager (32 tecken), finns aldrig i repot eller i skript |
+| Lösenord | genereras av Secrets Manager (32 tecken), finns aldrig i repot eller i script |
 | Parametergrupp | `require_secure_transport=1` (TLS krävs), långsamma frågor > 2 s loggas, utf8mb4 |
 | Automatisk backup | 1 dag (max på AWS Free plan), fönster 00:30–01:00 UTC, point-in-time restore |
 | Underhåll | söndag 02:00–03:00 UTC, automatiska minor-uppgraderingar |
@@ -5693,7 +5701,7 @@ __Kapacitetsberäkning:__ en t3.micro klarar cirka 30 samtidiga besökare under 
 | `db/<datum>/` | databasdumpar (`wordpress-<tid>.sql.gz`) | backup-timern | raderas efter 30 dagar |
 | `files/wp-content/` | synkade filer | backup-timern | gamla versioner raderas efter 30 dagar |
 | `files/last-backup.json` | tidpunkt för senaste filsynk | backup-timern | – |
-| `files/bootstrap-failures/` | loggar från servrar som inte kunde starta | uppstartsskriptet | – |
+| `files/bootstrap-failures/` | loggar från servrar som inte kunde starta | uppstartsscriptet | – |
 | alla | ofullständiga uppladdningar, tomma delete-markörer | – | städas efter 7 dagar |
  
 Kravet på 30 dagars backup uppfylls av S3 och inte av RDS automatiska backup, som bara får vara 1 dag på Free plan.
@@ -5879,7 +5887,7 @@ Portalen körs på EC2 enligt uppgiften, medan kontrollerna av hälsa och backup
 | `V49 resilience tests` | manuellt (val av test, databas-failover) | `production` | resilienstesterna, max 150 min, rapport som artefakt |
 | `V49 destroy` | manuellt, kräver att `nordvik` skrivs in | `production` | raderar allt utom `nordvik-github`, valfritt även sista snapshoten |
  
-Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar, 2 timmar för deploy, destroy och resilienstester, 1 timme för verify) via `nordvik-github-deploy-role`. Environment `production` får bara köras från branch `main`. I GitHub finns bara tre variabler (`AWS_DEPLOY_ROLE_ARN`, `ALERT_EMAIL`, `ADMIN_CIDR`) och inga hemligheter. `.gitignore` håller `config/nordvik.env` och verifieringsrapporter med kontonummer utanför repot, och `.gitattributes` tvingar LF-radslut för skript och mallar.
+Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar, 2 timmar för deploy, destroy och resilienstester, 1 timme för verify) via `nordvik-github-deploy-role`. Environment `production` får bara köras från branch `main`. I GitHub finns bara tre variabler (`AWS_DEPLOY_ROLE_ARN`, `ALERT_EMAIL`, `ADMIN_CIDR`) och inga hemligheter. `.gitignore` håller `config/nordvik.env` och verifieringsrapporter med kontonummer utanför repot, och `.gitattributes` tvingar LF-radslut för script och mallar.
  
 ### *__Defense in depth__*
  
@@ -5920,7 +5928,7 @@ Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar,
 | IAM i en komplex lösning mellan flera roller | 8 roller med en uppgift var (webbserver, NAT, flow logs, 2 Lambda, IT-drift, konsult, GitHub). Människor via grupper som bara får anta roller. Villkor (MFA, käll-IP, region, External ID). Explicita Deny som skyddsräcken. Rollpolicy och bucket policy som dubbla lås. OIDC i stället för nycklar |
 | Huvudsakligen IaC, parametriserad och återskapbar | 9 mallar med parametrar och export/import mellan lager. Inga resurser skapas manuellt i konsolen. Miljön revs och byggdes om helt från repot två gånger, och verify gick igenom direkt efteråt |
 | Defense in depth i väsentliga delar | se tabellen ovan: kant, nätverk, instanser, identitet, data och spårbarhet |
-| Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som skript och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
+| Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som script och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
  
 ### *__Kostnadsstyrning__*
  
@@ -5964,7 +5972,7 @@ En uppskattning bygger på antaganden. Den verkliga kostnaden syns först när m
 | Databasen under extrem last | Under stresstestet (120 besökare utan paus) blev db.t4g.micro flaskhalsen: 0,9 % HTTP 500 och `alb-5xx-errors` gick | sidcache (till exempel CloudFront eller ett cache-tillägg), större databasklass eller Aurora |
 | Uppstartstid | En ny server tar cirka 2–3 minuter att bygga och bli frisk, och minneslarmet kan slå till kortvarigt under uppstarten | färdig AMI ("golden image") med EC2 Image Builder, eller fler utvärderingsperioder |
 | Minnesmätning | `mem_used_percent` räknar sidcache som ledig | larmet använder `mem_available_percent` |
-| Larmgräns för databasens minne | Gränsen 200 MiB låg över normalnivån (cirka 170 MB) och larmet stod i ALARM från start | sänkt till 64 MiB. Lärdom: `aws cloudformation deploy` behåller en stacks gamla parametervärden, så gränsen skickas nu uttryckligen av deploy-skriptet |
+| Larmgräns för databasens minne | Gränsen 200 MiB låg över normalnivån (cirka 170 MB) och larmet stod i ALARM från start | sänkt till 64 MiB. Lärdom: `aws cloudformation deploy` behåller en stacks gamla parametervärden, så gränsen skickas nu uttryckligen av deploy-scriptet |
 | Dashboard | Två Metrics Insights-frågor i samma graf gav ett fel | en graf per fråga |
 | Tidszoner | Rapporter och de flesta loggar använder UTC, larmhistoriken svensk tid (+01:00) | anges vid varje logg i verifieringen |
 | TLS till databasen | Trafiken är krypterad, men WordPress verifierar inte databasens certifikat | installera RDS CA-paketet och verifiera certifikatet |
@@ -6014,7 +6022,7 @@ __Genom alla steg:__ GuardDuty (hotdetektering), Security Hub/Config (kontroll m
 AWS_MOV25/
 ├── .github/
 │   └── workflows/
-│       ├── V49_validate.yml        # lint av mallar och skript vid varje push
+│       ├── V49_validate.yml        # lint av mallar och script vid varje push
 │       ├── V49_deploy.yml          # bygger eller uppdaterar miljön (OIDC, ingen nyckel)
 │       ├── V49_verify.yml          # kontrollerar miljön mot kraven
 │       ├── V49_resilience.yml      # beteendetester: backup, larm, last, självläkning, AZ-bortfall
@@ -6058,7 +6066,7 @@ AWS_MOV25/
 │   │   ├── V49_set-admin-cidr.sh   # byter admin-nätet (egen IP / 198.51.100.0/24)
 │   │   └── V49_destroy.sh          # river miljön
 │   └── readme.md                   # den här dokumentationen
-├── .gitattributes                  # LF-radslut för skript och mallar
+├── .gitattributes                  # LF-radslut för script och mallar
 ├── .gitignore                      # håller nordvik.env och känsliga rapporter utanför repot
 └── README.md                       # översikt över kursens alla veckor
 ```
