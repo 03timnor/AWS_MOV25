@@ -5349,8 +5349,6 @@ desktop.ini
 ```
 
 ## *__2. Dokumentation__*
-
-## *__2. Dokumentation__*
  
 Hela miljön skapas från nio CloudFormation-mallar i `infra/` med `scripts/V49_deploy.sh`, antingen lokalt eller från GitHub Actions (workflow `V49 deploy`). Värden som varierar (e-post, admin-nät, storlekar, antal servrar, på/av-val för kostnad) sätts i `config/nordvik.env`, som inte versionshanteras (mall: `config/nordvik.env.example`), eller som repository-variabler i GitHub. Region: __eu-north-1 (Stockholm)__. Alla resurser heter `nordvik-<syfte>` och stackarna taggas `Project=nordvik`, `Company=Nordvik Fastigheter AB`, `Owner=03timnor` och `ManagedBy=CloudFormation`.
 
