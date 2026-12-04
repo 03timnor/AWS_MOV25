@@ -6277,7 +6277,7 @@ De `TargetTracking-…-AlarmLow` som står i ALARM tillhör Auto Scaling-gruppen
 
 ### *__Loggar och rapporter__*
 
-Nedan återges filerna i `docs/evidence/` i textform. Kan se lite konstigt ut i PDF format. Originalfilerna i repot är oförändrade.
+Nedan återges filerna i `docs/evidence/` i textform. Kan se lite konstigt ut i PDF-format. Originalfilerna i repot är oförändrade.
 
 ### *__Resiliens- och verifieringstest, alla tester (GitHub Actions, 2026-12-03):__*
 
