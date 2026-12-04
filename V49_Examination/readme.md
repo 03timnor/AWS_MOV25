@@ -6762,7 +6762,7 @@ instance  i-0e62330c430274327
 requests  1
 ```
 
-### *__Backuper i S3:__*
+### *__Backuper i S3 (lista över objekten):__*
 
 *Fil: `docs/evidence/backup-objects.txt`*
 
