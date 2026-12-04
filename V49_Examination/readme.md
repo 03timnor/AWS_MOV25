@@ -5900,35 +5900,6 @@ Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar,
 | Data | kryptering i vila (RDS, EFS, S3, EBS) och under överföring (TLS krävs av RDS, EFS och S3) · hemligheter genereras av AWS · backup som inte kan raderas av servrarna (roll __och__ bucket policy) · versionshantering |
 | Spårbarhet | CloudTrail i alla regioner med loggvalidering · central loggning · larm till driften |
  
-### *__Krav och var de uppfylls__*
- 
-| Krav | Lösning | Verifierat |
-|---|---|---|
-| 2 600 besök/dag, 10–20 samtidiga, 120 vid månadsskiftet | ALB + Auto Scaling 2–6, target tracking 60 %, förvärmning till 4 den 25:e–2:a | lasttest: 120 besökare, 0,0 % fel · stress: 3 → 5 servrar |
-| Tåla bortfall av en server | ELB-hälsokontroll, Auto Scaling ersätter, systemd startar om tjänster | självläkning: Apache åter efter 6 s, server ersatt efter 2 min 25 s, 100 % tillgänglighet |
-| Tåla bortfall av en AZ | allt i 2 AZ, RDS Multi-AZ, EFS regional | AZ-test: 94 % tillgänglighet, databasen bytte AZ |
-| Databas ~2 GB (+100 MB/mån) | RDS 20 GiB, autoskalning till 50 GiB | – |
-| Filer ~20 GB (+500 MB/mån) | EFS (växer automatiskt, IA efter 30 dagar) | – |
-| Backup 30 dagar utanför servrarna | S3 med livscykel, versionshantering, daglig timer, backup-kontroll | backup-test, `backup-stale` OK |
-| IT-drift full administration | `nordvik-it-ops-admin` | verify (D2), policysimulering |
-| Konsult bara läsrätt | `nordvik-consultant-readonly` | verify (D2) |
-| Servrar läsa/skriva backup men inte radera, inga nycklar | `nordvik-web-role` + bucket policy | verify, simulering (`explicitDeny`), test på server |
-| Databasen aldrig nåbar från internet | privat data-subnät utan route, db-sg, NACL, `PubliclyAccessible=false` | verify (D3) |
-| Admin bara från 198.51.100.0/24 (egen IP i labbet) | parametern `AdminCidr` i ALB-regler och IAM, `V49_set-admin-cidr.sh` | verify (D3), `admin-exposed` OK |
-| Larm CPU > 70 % 5 min, minne > 80 %, disk > 80 % | 3 larm till SNS | larmtest: alla tre gick till ALARM och OK, mail mottagna |
-| Max 120 USD/månad med budget och larm | budget med larm vid 50 %, 80 % och prognos 100 % | budgeten finns med verifierad mailadress och status Healthy |
-| All data i Sverige | eu-north-1, regionspärr för IT-drift och GitHub | verify (IaC) |
-| Mindre serverunderhåll | veckopatchning, ny AMI vid varje deploy, Session Manager, hanterade tjänster (RDS, EFS) | State Manager: Success |
-| Namngivning `nordvik-<syfte>` | alla resurser, bucket `nordvik-backup-03timnor-01` | – |
- 
-### *__VG-kriterier__*
- 
-| Kriterium | Hur |
-|---|---|
-| IAM i en komplex lösning mellan flera roller | 8 roller med en uppgift var (webbserver, NAT, flow logs, 2 Lambda, IT-drift, konsult, GitHub). Människor via grupper som bara får anta roller. Villkor (MFA, käll-IP, region, External ID). Explicita Deny som skyddsräcken. Rollpolicy och bucket policy som dubbla lås. OIDC i stället för nycklar |
-| Huvudsakligen IaC, parametriserad och återskapbar | 9 mallar med parametrar och export/import mellan lager. Inga resurser skapas manuellt i konsolen. Miljön revs och byggdes om helt från repot två gånger, och verify gick igenom direkt efteråt |
-| Defense in depth i väsentliga delar | se tabellen ovan: kant, nätverk, instanser, identitet, data och spårbarhet |
-| Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som script och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
  
 ### *__Kostnadsstyrning__*
  
@@ -6008,6 +5979,36 @@ __Genom alla steg:__ GuardDuty (hotdetektering), Security Hub/Config (kontroll m
 - __Säkerhet:__ HTTPS, WAF, inga servrar att patcha, oföränderliga backuper.
 - __Drift:__ IT-drift arbetar med applikationen i stället för med servrarna.
 - __Kostnad:__ i Nordviks storlek är EC2 i Free Tier billigast i dag. Vinsten med Fargate och Aurora är främst driften och tillgängligheten, så varje steg prövas mot budgeten på 120 USD/månad.
+
+### *__Krav och var de uppfylls__*
+ 
+| Krav | Lösning | Verifierat |
+|---|---|---|
+| 2 600 besök/dag, 10–20 samtidiga, 120 vid månadsskiftet | ALB + Auto Scaling 2–6, target tracking 60 %, förvärmning till 4 den 25:e–2:a | lasttest: 120 besökare, 0,0 % fel · stress: 3 → 5 servrar |
+| Tåla bortfall av en server | ELB-hälsokontroll, Auto Scaling ersätter, systemd startar om tjänster | självläkning: Apache åter efter 6 s, server ersatt efter 2 min 25 s, 100 % tillgänglighet |
+| Tåla bortfall av en AZ | allt i 2 AZ, RDS Multi-AZ, EFS regional | AZ-test: 94 % tillgänglighet, databasen bytte AZ |
+| Databas ~2 GB (+100 MB/mån) | RDS 20 GiB, autoskalning till 50 GiB | – |
+| Filer ~20 GB (+500 MB/mån) | EFS (växer automatiskt, IA efter 30 dagar) | – |
+| Backup 30 dagar utanför servrarna | S3 med livscykel, versionshantering, daglig timer, backup-kontroll | backup-test, `backup-stale` OK |
+| IT-drift full administration | `nordvik-it-ops-admin` | verify (D2), policysimulering |
+| Konsult bara läsrätt | `nordvik-consultant-readonly` | verify (D2) |
+| Servrar läsa/skriva backup men inte radera, inga nycklar | `nordvik-web-role` + bucket policy | verify, simulering (`explicitDeny`), test på server |
+| Databasen aldrig nåbar från internet | privat data-subnät utan route, db-sg, NACL, `PubliclyAccessible=false` | verify (D3) |
+| Admin bara från 198.51.100.0/24 (egen IP i labbet) | parametern `AdminCidr` i ALB-regler och IAM, `V49_set-admin-cidr.sh` | verify (D3), `admin-exposed` OK |
+| Larm CPU > 70 % 5 min, minne > 80 %, disk > 80 % | 3 larm till SNS | larmtest: alla tre gick till ALARM och OK, mail mottagna |
+| Max 120 USD/månad med budget och larm | budget med larm vid 50 %, 80 % och prognos 100 % | budgeten finns med verifierad mailadress och status Healthy |
+| All data i Sverige | eu-north-1, regionspärr för IT-drift och GitHub | verify (IaC) |
+| Mindre serverunderhåll | veckopatchning, ny AMI vid varje deploy, Session Manager, hanterade tjänster (RDS, EFS) | State Manager: Success |
+| Namngivning `nordvik-<syfte>` | alla resurser, bucket `nordvik-backup-03timnor-01` | – |
+ 
+### *__VG-kriterier__*
+ 
+| Kriterium | Hur |
+|---|---|
+| IAM i en komplex lösning mellan flera roller | 8 roller med en uppgift var (webbserver, NAT, flow logs, 2 Lambda, IT-drift, konsult, GitHub). Människor via grupper som bara får anta roller. Villkor (MFA, käll-IP, region, External ID). Explicita Deny som skyddsräcken. Rollpolicy och bucket policy som dubbla lås. OIDC i stället för nycklar |
+| Huvudsakligen IaC, parametriserad och återskapbar | 9 mallar med parametrar och export/import mellan lager. Inga resurser skapas manuellt i konsolen. Miljön revs och byggdes om helt från repot två gånger, och verify gick igenom direkt efteråt |
+| Defense in depth i väsentliga delar | se tabellen ovan: kant, nätverk, instanser, identitet, data och spårbarhet |
+| Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som script och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
 
 ### *__Mappstruktur__*
 
