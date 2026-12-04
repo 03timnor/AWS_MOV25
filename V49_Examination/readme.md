@@ -5926,17 +5926,36 @@ Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar,
  
 ### *__Kostnadsstyrning__*
  
+#### *__Val i miljön som håller nere kostnaden__*
+ 
 | Val | Effekt |
 |---|---|
-| t3.micro, t4g.micro (NAT) och db.t4g.micro | Free Tier-berättigade typer (för RDS gäller Free Tier bara Single-AZ – Multi-AZ kostar extra men krävs för AZ-bortfall) |
+| t3.micro, t4g.micro (NAT) och db.t4g.micro | minsta lämpliga storlekar, Free Tier-berättigade (för RDS gäller Free Tier bara Single-AZ – Multi-AZ kostar extra men krävs för AZ-bortfall) |
 | NAT-instans i stället för NAT Gateway | några USD i stället för cirka 35 USD/månad |
 | S3 gateway endpoint | gratis, backup och paket går inte via NAT |
 | Flow logs bara för `REJECT` | mindre loggvolym |
-| Minimum 2 servrar, förvärmning bara vid månadsskiftet | betalar bara för kapacitet när den behövs |
-| EFS Infrequent Access efter 30 dagar | billigare lagring för gamla filer |
-| WAF och HTTPS valbara | slås på när Nordvik har domän (WAF cirka 8–10 USD/månad) |
-| `DB_MULTI_AZ=false` | billigare labbläge (används inte – Multi-AZ krävs för AZ-bortfall) |
-| Budget med larm | mail vid 50 % och 80 % av 120 USD och om prognosen överstiger budgeten |
+| Minimum 2 servrar, förvärmning bara vid månadsskiftet | betalar bara för extra kapacitet när den behövs |
+| EFS Infrequent Access efter 30 dagar | billigare lagring för filer som sällan används |
+| WAF och HTTPS valbara | slås på när Nordvik har en domän (WAF cirka 8–10 USD/månad) |
+| Livscykelregler på backup och loggar | backuper raderas efter 30 dagar, loggar efter 30 dagar, CloudTrail efter 90 dagar |
+ 
+#### *__Uppföljning av kostnaden__*
+ 
+| Steg | Hur | Status i labbet |
+|---|---|---|
+| Budget med larm | `nordvik-monthly-budget`: mail vid 50 % och 80 % av 120 USD och om prognosen överstiger 100 % | finns, mailadressen verifierad, status Healthy |
+| Uppskattning före drift | AWS Pricing Calculator för eu-north-1: 2 × t3.micro (4 under månadsskiftet), RDS db.t4g.micro Multi-AZ 20 GB, ALB, NAT-instans, EFS cirka 20 GB, S3 och CloudWatch | bör göras före driftsättning – labbets kostnad är inte representativ, eftersom miljön revs mellan testerna |
+| Utvärdering efter en tids drift | se nedan | görs när miljön har körts dygnet runt i en till två månader |
+ 
+#### *__Utvärdera och anpassa efter en tids drift__*
+ 
+En uppskattning bygger på antaganden. Den verkliga kostnaden syns först när miljön har körts med riktiga hyresgäster, och då kan miljön anpassas efter faktisk användning:
+ 
+- __Följ kostnaden per tjänst:__ aktivera taggen `Project=nordvik` som kostnadstagg (cost allocation tag) och följ kostnaden per tjänst och månad i AWS Cost Explorer. Då syns vad som kostar mest – till exempel RDS Multi-AZ, ALB eller datatrafik.
+- __Jämför med mätvärdena:__ CloudWatch visar hur mycket CPU, minne och disk som faktiskt används och hur många servrar som körs över månaden. Ligger servrarna långt under CPU-målet även vid månadsskiftet kan förvärmningen sänkas. Ligger de ofta vid max behövs större instanser eller cache.
+- __Låt AWS föreslå storlekar:__ AWS Compute Optimizer analyserar några veckors mätvärden och föreslår om instanserna är för stora eller för små. AWS Trusted Advisor pekar ut resurser som inte används.
+- __Binda kostnaden när användningen är stabil:__ när storlekarna har satt sig kan Savings Plans eller reserverad kapacitet för RDS ge lägre pris mot ett åtagande på ett eller tre år – men inte förrän man vet vad som faktiskt behövs.
+- __Upprepa:__ gå igenom kostnaden varje månad efter månadsskiftet, när toppen har passerat, och justera budgetens nivåer om behovet ändras.
  
 ### *__Begränsningar och iakttagelser__*
  
