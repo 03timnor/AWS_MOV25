@@ -5752,6 +5752,25 @@ Användarna har inga egna rättigheter. Allt ligger i rollerna, och användare s
 | Ändra sin egen roll | ✗ | ✗ | ✗ |
  
 GitHub-rollen (`nordvik-github-deploy-role`) har PowerUserAccess, eftersom den bygger och river hela miljön. Den begränsas i stället av __vem__ som kan anta den (bara workflows i repot från `main` eller environment `production`), av regionspärren och av att den inte kan ändra sin egen roll.
+
+#### *__Verifiering av behörigheterna__*
+
+Rollerna har testats på två sätt: med __IAM-policysimulatorn__ (AWS utvärderar rollens riktiga policyer och svarar `allowed`, `implicitDeny` = ingen policy tillåter, eller `explicitDeny` = en Deny-regel stoppar) och med __riktiga anrop__ från en webbserver som använder sin roll. Resultaten kommer från `docs/evidence/verification-2026-12-03.md`.
+
+| Roll | Test | Metod | Förväntat | Resultat |
+|---|---|---|---|---|
+| `nordvik-web-role` | skriva backup (`s3:PutObject`) | simulering | tillåts | `allowed` – PASS |
+| `nordvik-web-role` | radera backup (`s3:DeleteObject`) | simulering | nekas | `explicitDeny` – PASS |
+| `nordvik-web-role` | inga lagrade nycklar på servern | riktigt anrop (`sts get-caller-identity` på servern) | servern använder sin instansroll | `assumed-role/nordvik-web-role/i-…` – PASS |
+| `nordvik-web-role` | skriva till backup-bucketen | riktigt anrop från servern | lyckas | `write-ok` – PASS |
+| `nordvik-web-role` | radera från backup-bucketen | riktigt anrop från servern | nekas | `delete-denied` – PASS |
+| `nordvik-consultant-readonly` | lista instanser (`ec2:DescribeInstances`) | simulering | tillåts | `allowed` – PASS |
+| `nordvik-consultant-readonly` | läsa loggar (`logs:FilterLogEvents`) | simulering | tillåts | `allowed` – PASS |
+| `nordvik-consultant-readonly` | läsa backupdata (`s3:GetObject`) | simulering | nekas | `explicitDeny` – PASS |
+| `nordvik-consultant-readonly` | stoppa en instans (`ec2:StopInstances`) | simulering | nekas | `implicitDeny` – PASS |
+| `nordvik-it-ops-admin` | stoppa en instans (`ec2:StopInstances`) | simulering | tillåts | `allowed` – PASS |
+
+Simuleringen visar vad policyerna tillåter. De riktiga anropen från servern visar att webbserverns roll också fungerar så i miljön. För IT-drift och konsulten gjordes inga riktiga anrop, eftersom rollerna kräver MFA och inga användare skapades i labbet – kravet på MFA och admin-nät vid inloggningen framgår av rollernas trust policy (se verifieringsbilderna).
  
 ### *__Monitorering__*
  
