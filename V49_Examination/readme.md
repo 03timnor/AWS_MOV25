@@ -5932,6 +5932,21 @@ En uppskattning bygger på antaganden. Den verkliga kostnaden syns först när m
 - __Låt AWS föreslå storlekar:__ AWS Compute Optimizer analyserar några veckors mätvärden och föreslår om instanserna är för stora eller för små. AWS Trusted Advisor pekar ut resurser som inte används.
 - __Binda kostnaden när användningen är stabil:__ när storlekarna har satt sig kan Savings Plans eller reserverad kapacitet för RDS ge lägre pris mot ett åtagande på ett eller tre år – men inte förrän man vet vad som faktiskt behövs.
 - __Upprepa:__ gå igenom kostnaden varje månad efter månadsskiftet, när toppen har passerat, och justera budgetens nivåer om behovet ändras.
+
+### *__Dimensionering och löpande utvärdering__*
+ 
+Miljön är dimensionerad efter förutsättningarna i verksamhetsunderlaget (2 600 besök/dag, 10–20 samtidiga, upp mot 120 vid månadsskiftet, cirka 2 GB databas och 20 GB filer) och efter lasttesterna i labbet. Det är uppskattningar. Lasttestet simulerar besökare med curl, medan riktiga hyresgäster loggar in, laddar upp filer och använder portalen på andra sätt och vid andra tider. Det riktiga testet blir när portalen är i drift, och därför bör miljön utvärderas löpande. Inte bara kostnaden utan också behovet av resurser.
+ 
+| Antagande i dag | Följs upp med | Anpassas genom |
+|---|---|---|
+| En t3.micro klarar cirka 30 samtidiga besökare | CPU, minne och antal servrar på dashboarden, ALB:ns svarstider och 5xx-fel | `INSTANCE_TYPE`, `MIN_SIZE`, `MAX_SIZE` i `config/nordvik.env` |
+| Toppen ligger den 25:e–2:a | när antalet servrar faktiskt ökar över månaden | `MONTH_END_MIN_SIZE`, tiderna för schemalagd skalning i mallen |
+| CPU-mål 60 % och larm vid 70/80/80 % | hur ofta larmen går och om de leder till åtgärd | parametrarna i `V49_05-app.yaml` och `V49_06-monitoring.yaml` |
+| db.t4g.micro räcker vid normal last | databasens CPU, minne och anslutningar, långsamma frågor i loggen | `DB_INSTANCE_CLASS`, sidcache eller Aurora (se Cloud native) |
+| Databasen växer 100 MB/mån och filerna 500 MB/mån | `FreeStorageSpace` och EFS-storleken | databasens lagring i `V49_03-data.yaml`, EFS växer själv |
+| Backup en gång per dygn räcker | hur mycket data som ändras per dag | backup-timerns schema |
+ 
+__Arbetssätt:__ gå igenom mätvärden, larm och kostnad efter varje månadsskifte och samla underlaget i några månader innan större ändringar görs. Eftersom allt är IaC ändras ett värde i inställningarna eller mallen och rullas ut med `V49 deploy` – servrarna byts ut en i taget utan avbrott. Kostnadsdelen beskrivs under *Kostnadsstyrning*.
  
 ### *__Begränsningar och iakttagelser__*
  
