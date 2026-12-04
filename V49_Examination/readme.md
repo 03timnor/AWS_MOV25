@@ -5964,7 +5964,7 @@ __Arbetssätt:__ gå igenom mätvärden, larm och kostnad efter varje månadsski
 | RDS automatisk backup | 1 dag (max på Free plan) | 30 dagar uppfylls av S3-dumparna. 7 dagar eller mer på ett betalt konto |
 | EFS | AWS Backup avstängt | med avsikt – filerna säkerhetskopieras till S3 |
 | CloudTrail | Ingen KMS-kryptering och ingen koppling till CloudWatch Logs | valt bort för kostnaden. Kan slås på |
-| GitHub | Required reviewers är inte påslaget för `production` | i produktion: en annan person i IT-drift godkänner varje deploy |
+| GitHub | Required reviewers är inte påslaget för `production` – i labbet finns bara en person, som då skulle godkänna sina egna körningar. Environmenten är begränsad till `main` | i produktion: en annan person i IT-drift godkänner varje deploy och destroy, och administratörer får inte gå förbi regeln |
 | IAM-grupper | Tomma i labbet | användare läggs till med `V49_create-iam-users.sh` när personerna börjar |
 | Admin-nät | Labbet använder egen IP | `V49_set-admin-cidr.sh 198.51.100.0/24` vid överlämning |
 | Kostnad i labbet | Miljön revs mellan testerna och var bara uppe några timmar åt gången, delvis inom Free Tier. Budgetens siffror för december säger därför inte vad drift dygnet runt kostar | kostnaden för kontinuerlig drift uppskattas med AWS Pricing Calculator och följs upp efter en tids drift (se Kostnadsstyrning) |
