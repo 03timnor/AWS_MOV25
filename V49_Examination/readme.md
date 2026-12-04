@@ -1,4 +1,4 @@
-# Examination - Nordvik Fastigheter AB, hyresgästportal i AWS
+# Examination - Nordvik Fastigheter AB, hyresgästportal i AWS (V49)
 
 Repository: https://github.com/03timnor/AWS_MOV25
 
@@ -5643,7 +5643,7 @@ __Kapacitetsberäkning:__ en t3.micro klarar cirka 30 samtidiga besökare under 
 | 2/8 | monterar EFS på `/mnt/efs` med `tls,iam` |
 | 3/8 | läser databasens inloggning från Secrets Manager via instansrollen och väntar tills databasen svarar (TLS) |
 | 4/8 | installerar WP-CLI och WordPress från den officiella tarballen. `wp-content` pekar till EFS |
-| 5/8 | skriver `wp-config.php` (lås på EFS så att två servrar inte gör det samtidigt). Den första servern installerar saiten och temat. Sidan "under konstruktion" skapas om den saknas, och varje start sätter `blog_public=0` (inte indexerad) |
+| 5/8 | skriver `wp-config.php` (lås på EFS så att två servrar inte gör det samtidigt). Den första servern installerar WordPress-siten och temat. Sidan "under konstruktion" skapas om den saknas, och varje start sätter `blog_public=0` (inte indexerad) |
 | 6/8 | härdar Apache och PHP (dolda versioner, inga kataloglistningar, ingen PHP i uploads, säkerhetsheaders, `X-Robots-Tag: noindex, nofollow`), PHP-FPM med 6 workers, systemd `Restart=always` för httpd och php-fpm |
 | 7/8 | konfigurerar CloudWatch-agenten (minne, disk, 5 loggfiler) och backup-timern |
 | 8/8 | testar `/healthz.php` och skickar `cfn-signal`. Vid fel laddas loggen upp till `s3://…/files/bootstrap-failures/` |
@@ -6007,14 +6007,6 @@ __Genom alla steg:__ GuardDuty (hotdetektering), Security Hub/Config (kontroll m
 - __Säkerhet:__ HTTPS, WAF, inga servrar att patcha, oföränderliga backuper.
 - __Drift:__ IT-drift arbetar med applikationen i stället för med servrarna.
 - __Kostnad:__ i Nordviks storlek är EC2 i Free Tier billigast i dag. Vinsten med Fargate och Aurora är främst driften och tillgängligheten, så varje steg prövas mot budgeten på 120 USD/månad.
- 
-#### *__Vad det ger__*
- 
-- __Skalbarhet:__ containrar och Aurora följer lasten på sekunder.
-- __Säkerhet:__ HTTPS, WAF, inga servrar att patcha, oföränderliga backuper.
-- __Drift:__ IT-drift arbetar med applikationen i stället för med servrarna.
-- __Kostnad:__ i Nordviks storlek är EC2 i Free Tier billigast i dag. Vinsten med Fargate och Aurora är främst driften och tillgängligheten, så varje steg prövas mot budgeten på 120 USD/månad.
-
 
 ### *__Mappstruktur__*
 
