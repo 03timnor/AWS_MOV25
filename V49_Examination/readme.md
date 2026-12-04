@@ -2,13 +2,13 @@
 
 Repository: https://github.com/03timnor/AWS_MOV25
 
-*Tim Noreliusson Lingestedt, 2026-12-03*
+*Tim Noreliusson Lingestedt, 2026-12-04*
 
 Examinationen går ut på att bygga en driftsäker och kostnadseffektiv hyresgästportal (WordPress) för Nordvik Fastigheter AB i AWS. Portalen ska klara normal last och toppen vid månadsskiftet, tåla bortfall av en server eller en hel tillgänglighetszon, säkerhetskopieras i 30 dagar utanför servrarna, larma driften vid hög CPU, minne och disk, hålla sig inom 120 USD/månad och lagra all data i Sverige.
 
-För att uppnå Väl Godkänt nivå ska miljön byggas huvudsakligen som kod (*IaC*, parametriserad och återskapbar), med en genomtänkt IAM-design med flera roller, skydd i flera lager (*defense in depth*) och automation.
+För att uppnå Väl Godkänt nivå ska miljön byggas huvudsakligen som kod (IaC, parametriserad och återskapbar), med en genomtänkt IAM-design med flera roller, skydd i flera lager (defense in depth) och automation.
 
-## *__1. Skapa infrastrukturen / miljön med CloudFormation-mallar, script och workflows (Kod)__*
+## *__1. CloudFormation-mallar, script och workflows (Kod)__*
 
 ### *__V49_00-foundation.yaml__*
 
