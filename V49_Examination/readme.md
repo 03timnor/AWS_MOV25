@@ -5900,7 +5900,6 @@ Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar,
 | Data | kryptering i vila (RDS, EFS, S3, EBS) och under överföring (TLS krävs av RDS, EFS och S3) · hemligheter genereras av AWS · backup som inte kan raderas av servrarna (roll __och__ bucket policy) · versionshantering |
 | Spårbarhet | CloudTrail i alla regioner med loggvalidering · central loggning · larm till driften |
  
- 
 ### *__Kostnadsstyrning__*
  
 #### *__Val i miljön som håller nere kostnaden__*
