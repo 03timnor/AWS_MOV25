@@ -27,4 +27,4 @@
 - [x] [V48](https://github.com/03timnor/AWS_MOV25/tree/main/V48)
 
 ## *__V49 - Examination__*
-- [ ] [V49](https://github.com/03timnor/AWS_MOV25/tree/main/V49_Examination)
+- [x] [V49](https://github.com/03timnor/AWS_MOV25/tree/main/V49_Examination)
