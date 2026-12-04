@@ -5459,7 +5459,7 @@ Manuella workflows startas under __Actions → workflow → Run workflow__.
  
 | Tjänst | Typ | Egenskaper | I Nordviks miljö |
 |---|---|---|---|
-| EBS | blocklagring | disk till __en__ server i en AZ, försvinner med servern om den ska | rotdisken (8 GiB gp3, krypterad) |
+| EBS | blocklagring | disk till __en__ server i en AZ, raderas när servern avslutas | rotdisken (8 GiB gp3, krypterad) |
 | EFS | fillagring (NFS) | delas av många servrar i flera AZ, växer automatiskt | `wp-content` (uppladdningar, teman, tillägg), cirka 20 GB |
 | S3 | objektlagring | obegränsad, mycket hållbar, livscykel och versionshantering | backuper i 30 dagar, CloudTrail-loggar |
 | RDS | hanterad databas | AWS sköter installation, patchar, backup och failover | MariaDB Multi-AZ, cirka 2 GB |
@@ -5887,7 +5887,7 @@ Portalen körs på EC2 enligt uppgiften, medan kontrollerna av hälsa och backup
 | `V49 resilience tests` | manuellt (val av test, databas-failover) | `production` | resilienstesterna, max 150 min, rapport som artefakt |
 | `V49 destroy` | manuellt, kräver att `nordvik` skrivs in | `production` | raderar allt utom `nordvik-github`, valfritt även sista snapshoten |
  
-Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar, 2 timmar för deploy, destroy och resilienstester, 1 timme för verify) via `nordvik-github-deploy-role`. Environment `production` får bara köras från branch `main`. I GitHub finns bara tre variabler (`AWS_DEPLOY_ROLE_ARN`, `ALERT_EMAIL`, `ADMIN_CIDR`) och inga hemligheter. `.gitignore` håller `config/nordvik.env` och verifieringsrapporter med kontonummer utanför repot, och `.gitattributes` tvingar LF-radslut för script och mallar.
+Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar, 2 timmar för deploy, destroy och resilienstester, 1 timme för verify) via `nordvik-github-deploy-role`. Environment `production` får bara köras från branch `main`. I GitHub finns bara tre variabler (`AWS_DEPLOY_ROLE_ARN`, `ALERT_EMAIL`, `ADMIN_CIDR`) och inga hemligheter. `.gitignore` håller `config/nordvik.env` och lokala verifieringsrapporter (med kontonummer) i `docs/` utanför repot – rapporterna i `docs/evidence/` är maskerade och incheckade med avsikt – och `.gitattributes` tvingar LF-radslut för script och mallar.
  
 ### *__Defense in depth__*
  
@@ -5916,7 +5916,7 @@ Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar,
 | Databasen aldrig nåbar från internet | privat data-subnät utan route, db-sg, NACL, `PubliclyAccessible=false` | verify (D3) |
 | Admin bara från 198.51.100.0/24 (egen IP i labbet) | parametern `AdminCidr` i ALB-regler och IAM, `V49_set-admin-cidr.sh` | verify (D3), `admin-exposed` OK |
 | Larm CPU > 70 % 5 min, minne > 80 %, disk > 80 % | 3 larm till SNS | larmtest: alla tre gick till ALARM och OK, mail mottagna |
-| Max 120 USD/månad med budget och larm | budget med larm vid 50 %, 80 % och prognos 100 % | budget: prognos 1,89 USD för december |
+| Max 120 USD/månad med budget och larm | budget med larm vid 50 %, 80 % och prognos 100 % | budgeten finns med verifierad mailadress och status Healthy |
 | All data i Sverige | eu-north-1, regionspärr för IT-drift och GitHub | verify (IaC) |
 | Mindre serverunderhåll | veckopatchning, ny AMI vid varje deploy, Session Manager, hanterade tjänster (RDS, EFS) | State Manager: Success |
 | Namngivning `nordvik-<syfte>` | alla resurser, bucket `nordvik-backup-03timnor-01` | – |
@@ -5982,6 +5982,7 @@ En uppskattning bygger på antaganden. Den verkliga kostnaden syns först när m
 | GitHub | Required reviewers är inte påslaget för `production` | i produktion: en annan person i IT-drift godkänner varje deploy |
 | IAM-grupper | Tomma i labbet | användare läggs till med `V49_create-iam-users.sh` när personerna börjar |
 | Admin-nät | Labbet använder egen IP | `V49_set-admin-cidr.sh 198.51.100.0/24` vid överlämning |
+| Kostnad i labbet | Miljön revs mellan testerna och var bara uppe några timmar åt gången, delvis inom Free Tier. Budgetens siffror för december säger därför inte vad drift dygnet runt kostar | kostnaden för kontinuerlig drift uppskattas med AWS Pricing Calculator och följs upp efter en tids drift (se Kostnadsstyrning) |
 
 ### *__Väg till Cloud native / Cloud native strategi__*
  
