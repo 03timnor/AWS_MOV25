@@ -5371,7 +5371,7 @@ Alla kommandon körs från mappen `V49_Examination/`.
 cp config/nordvik.env.example config/nordvik.env
 ```
  
-Fyll i `ALERT_EMAIL` (driftmailet). `ADMIN_CIDR` kan lämnas tom – då används din egen publika IP. `config/nordvik.env` ignoreras av git och hamnar aldrig i repot. Efter första deployen kommer ett mail från AWS SNS som måste bekräftas, annars når larmen inte fram.
+Fyll i `ALERT_EMAIL` (driftmailet). `ADMIN_CIDR` kan lämnas tom – då används datorns egen publika IP. `config/nordvik.env` ignoreras av git och hamnar aldrig i repot. Efter första deployen kommer ett mail från AWS SNS som måste bekräftas, annars når larmen inte fram.
  
 #### *__Mallarna__*
  
@@ -5468,7 +5468,7 @@ Uppdelningen gör servrarna __tillståndslösa__: inget som måste sparas ligger
  
 ### *__Virtualiseringsnivåerna__*
  
-| Nivå | Vad som virtualiseras | Du ansvarar för | AWS-tjänst | Start | Betalning |
+| Nivå | Vad som virtualiseras | Kunden (Nordvik) ansvarar för | AWS-tjänst | Start | Betalning |
 |---|---|---|---|---|---|
 | Virtuell maskin (VM) | hårdvaran – varje VM har eget operativsystem ovanpå en hypervisor (Nitro) | operativsystem, patchar, runtime, applikation | EC2 | minuter | per sekund som servern körs |
 | Container | operativsystemet – containrar delar värdens kärna men är isolerade processer | image med runtime och applikation | ECS, EKS, Fargate | sekunder | per server (ECS på EC2) eller per container och sekund (Fargate) |
@@ -5874,7 +5874,7 @@ Portalen körs på EC2 enligt uppgiften, medan kontrollerna av hälsa och backup
 | `V49_az-failure-test.sh` | tar bort en AZ ur Auto Scaling-gruppen, kan samtidigt tvinga en RDS-failover, mäter tillgängligheten och återställer |
 | `V49_backup-now.sh` | kör backupen direkt och kontrollerar att den nådde S3 |
 | `V49_create-iam-users.sh` | skapar användare i `nordvik-it-ops` eller `nordvik-consultants`, med engångslösenord och lösenordspolicy |
-| `V49_set-admin-cidr.sh` | byter admin-nätet överallt där det används (ALB-regler, IT-driftsrollens trust policy och skalspärr). Utan argument: din egen IP. Vid överlämning: `198.51.100.0/24` |
+| `V49_set-admin-cidr.sh` | byter admin-nätet överallt där det används (ALB-regler, IT-driftsrollens trust policy och skalspärr). Utan argument: den egna publika IP:n. Vid överlämning: `198.51.100.0/24` |
 | `V49_destroy.sh` | raderar allt i omvänd ordning efter bekräftelse, tömmer behållna buckets. `--yes`, `--keep-github`, `--delete-snapshots` |
  
 ### *__GitHub Actions__*
@@ -6007,7 +6007,7 @@ __Genom alla steg:__ GuardDuty (hotdetektering), Security Hub/Config (kontroll m
 |---|---|
 | IAM i en komplex lösning mellan flera roller | 8 roller med en uppgift var (webbserver, NAT, flow logs, 2 Lambda, IT-drift, konsult, GitHub). Människor via grupper som bara får anta roller. Villkor (MFA, käll-IP, region, External ID). Explicita Deny som skyddsräcken. Rollpolicy och bucket policy som dubbla lås. OIDC i stället för nycklar |
 | Huvudsakligen IaC, parametriserad och återskapbar | 9 mallar med parametrar och export/import mellan lager. Inga resurser skapas manuellt i konsolen. Miljön revs och byggdes om helt från repot två gånger, och verify gick igenom direkt efteråt |
-| Defense in depth i väsentliga delar | se tabellen ovan: kant, nätverk, instanser, identitet, data och spårbarhet |
+| Defense in depth i väsentliga delar | se avsnittet Defense in depth: kant, nätverk, instanser, identitet, data och spårbarhet |
 | Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som script och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
 
 ### *__Mappstruktur__*
