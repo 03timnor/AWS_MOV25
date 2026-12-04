@@ -5350,7 +5350,686 @@ desktop.ini
 
 ## *__2. Dokumentation__*
 
+## *__2. Dokumentation__*
+ 
+Hela miljön skapas från nio CloudFormation-mallar i `infra/` med `scripts/V49_deploy.sh`, antingen lokalt eller från GitHub Actions (workflow `V49 deploy`). Värden som varierar (e-post, admin-nät, storlekar, antal servrar, på/av-val för kostnad) sätts i `config/nordvik.env`, som inte versionshanteras (mall: `config/nordvik.env.example`), eller som repository-variabler i GitHub. Region: __eu-north-1 (Stockholm)__. Alla resurser heter `nordvik-<syfte>` och stackarna taggas `Project=nordvik`, `Company=Nordvik Fastigheter AB`, `Owner=03timnor` och `ManagedBy=CloudFormation`.
 
+### *__Så körs miljön__*
+ 
+#### *__Förutsättningar__*
+ 
+| Behövs | Till |
+|---|---|
+| AWS CLI v2 med administratörsbehörighet | alla skript |
+| Bash (Git Bash på Windows) | alla skript |
+| `cfn-lint` och `shellcheck` (valfritt) | `V49_validate.sh` – hoppas över om de saknas |
+| GitHub CLI `gh` (valfritt) | hämta rapporter och körningar från GitHub |
+ 
+Alla kommandon körs från mappen `V49_Examination/`.
+ 
+#### *__Inställningar (en gång)__*
+ 
+```bash
+cp config/nordvik.env.example config/nordvik.env
+```
+ 
+Fyll i `ALERT_EMAIL` (driftmailet). `ADMIN_CIDR` kan lämnas tom – då används din egen publika IP. `config/nordvik.env` ignoreras av git och hamnar aldrig i repot. Efter första deployen kommer ett mail från AWS SNS som måste bekräftas, annars når larmen inte fram.
+ 
+#### *__Mallarna__*
+ 
+Mallarna i `infra/` körs inte var för sig. `V49_deploy.sh` driftsätter dem med `aws cloudformation deploy` i rätt ordning (08 → 00 → 06), med parametrar från `config/nordvik.env`. Budgetmallen deployas till us-east-1, alla andra till eu-north-1. En mall som inte har ändrats lämnas orörd.
+ 
+#### *__Skripten__*
+ 
+| Skript | Kommando | När |
+|---|---|---|
+| `V49_validate.sh` | `bash scripts/V49_validate.sh` (`--offline` utan AWS) | före varje deploy |
+| `V49_deploy.sh` | `bash scripts/V49_deploy.sh` – alla stackar · `bash scripts/V49_deploy.sh app monitoring` – bara de angivna · `bash scripts/V49_deploy.sh github` – GitHub-rollen (en gång) | bygga eller uppdatera miljön |
+| `V49_verify.sh` | `bash scripts/V49_verify.sh` (`--skip-instance-tests` utan kontrollerna på servern) | efter deploy, ändrar inget |
+| `V49_resilience-test.sh` | `bash scripts/V49_resilience-test.sh all --with-db-failover` – eller bara `backup`, `alarms`, `load`, `self-healing`, `az-failure` | testa beteendet, __ändrar miljön__ (`all` tog cirka 45–60 min i testerna) |
+| `V49_load-test.sh` | `bash scripts/V49_load-test.sh 120 20 5` (besökare, minuter, lästid i s, `0` = stress) | lasttest separat |
+| `V49_alarm-test.sh` | `bash scripts/V49_alarm-test.sh all --wait` (eller `cpu`, `memory`, `disk`) · `status` visar larmen | testa larmen separat |
+| `V49_self-healing-test.sh` | `bash scripts/V49_self-healing-test.sh` | testa självläkning separat |
+| `V49_az-failure-test.sh` | `bash scripts/V49_az-failure-test.sh --with-db-failover` | testa AZ-bortfall separat |
+| `V49_backup-now.sh` | `bash scripts/V49_backup-now.sh` | ta en backup direkt |
+| `V49_create-iam-users.sh` | `bash scripts/V49_create-iam-users.sh it-ops anna.lind erik.berg` · `… consultant konsult.namn` | när personerna ska ha åtkomst |
+| `V49_set-admin-cidr.sh` | `bash scripts/V49_set-admin-cidr.sh` – egen IP · `bash scripts/V49_set-admin-cidr.sh 198.51.100.0/24` – kontorsnätet | när IP:n ändras, och vid överlämning |
+| `V49_destroy.sh` | `bash scripts/V49_destroy.sh` (frågar om bekräftelse) · `--delete-snapshots` raderar även sista RDS-snapshoten | riva miljön |
+| `V49_lib.sh` | körs inte själv – läses in av de andra skripten | – |
+ 
+#### *__GitHub Actions (förberedelse en gång)__*
+ 
+1. Skapa GitHub-rollen lokalt: `bash scripts/V49_deploy.sh github`. Värdet `GitHubDeployRoleArn` skrivs ut.
+2. __Settings → Environments:__ skapa `production` och begränsa den till branch `main`.
+3. __Settings → Secrets and variables → Actions → Variables:__ lägg in `AWS_DEPLOY_ROLE_ARN` (värdet från steg 1), `ALERT_EMAIL` och `ADMIN_CIDR`.
+ 
+Inga hemligheter eller AWS-nycklar läggs i GitHub – workflows loggar in med OIDC.
+ 
+#### *__Workflows__*
+ 
+Manuella workflows startas under __Actions → workflow → Run workflow__.
+ 
+| Workflow | Startas | Val vid start |
+|---|---|---|
+| `V49 validate` | automatiskt vid push och pull request som rör V49 (kan också köras manuellt) | – |
+| `V49 deploy` | manuellt | `stacks`: tomt = alla, annars till exempel `app monitoring` |
+| `V49 verify` | manuellt | `instance_tests`: med eller utan kontrollerna på en server |
+| `V49 resilience tests` | manuellt | `test`: `all`, `backup`, `alarms`, `load`, `self-healing`, `az-failure` · `with_db_failover` |
+| `V49 destroy` | manuellt | `confirm`: skriv `nordvik` · `delete_snapshots`: radera sista RDS-snapshoten |
+ 
+`V49 deploy` (måndagar) och `V49 verify` (dagligen) kan även köras schemalagt om repository-variablerna `ENABLE_WEEKLY_REFRESH` respektive `ENABLE_DAILY_VERIFY` sätts till `true`. Rapporterna från verify och resilience sparas som artefakter i körningen.
+ 
+#### *__Vanlig ordning__*
+ 
+1. `validate` → 2. `deploy` → 3. bekräfta SNS-mailet → 4. `verify` → 5. `resilience tests` → 6. `destroy` när miljön inte behövs.
+ 
+### *__Centrala AWS-tjänster__*
+ 
+#### *__Compute__*
+ 
+| Tjänst | Vad det är | I Nordviks miljö |
+|---|---|---|
+| EC2 | virtuella servrar med valfritt operativsystem och storlek | webbservrarna (t3.micro) och NAT-instansen (t4g.micro) |
+| AMI och launch template | AMI = avbilden servern startar från. Launch template = mall för hur en server startas (AMI, typ, nätverk, roll, user data) | Amazon Linux 2023 + `nordvik-web-lt`, så att alla servrar byggs identiskt |
+| Auto Scaling | startar och avslutar servrar efter last, schema och hälsa | `nordvik-web-asg`, 2–6 servrar i två AZ |
+| Lambda | kod som körs vid en händelse, utan servrar, betalning per anrop | hälso- och backupkontrollen |
+| ECS / Fargate | kör containrar, med eller utan egna servrar | används inte än – nästa steg i cloud native-strategin |
+ 
+#### *__Network__*
+ 
+| Tjänst | Vad det är | I Nordviks miljö |
+|---|---|---|
+| VPC och subnät | eget isolerat nätverk, uppdelat i subnät per AZ | 10.0.0.0/16 med publika, app- och data-subnät i två AZ |
+| Internet gateway och NAT | IGW = väg in och ut för publika subnät. NAT = bara utgående trafik för privata subnät | IGW för ALB, NAT-instans för webbservrarnas uppdateringar |
+| Route tables | bestämmer vart trafiken från ett subnät går | data-nivån saknar helt väg till internet |
+| Security groups | brandvägg per resurs, stateful, bara tillåt-regler | kedjan alb → web → db/efs |
+| Network ACL | brandvägg per subnät, stateless, tillåt- och neka-regler | andra lagret, framför allt för data-nivån |
+| Elastic Load Balancing (ALB) | fördelar HTTP-trafik över friska servrar i flera AZ | `nordvik-alb`, även spärr av wp-admin i kanten |
+| VPC endpoints | privat väg till AWS-tjänster utan internet | S3 gateway endpoint för backup och paket |
+| VPC flow logs | loggar trafik i VPC:n | avvisad trafik till CloudWatch |
+| Route 53, CloudFront | DNS respektive CDN | används inte än (ingen domän) – del av cloud native-strategin |
+ 
+#### *__Storage__*
+ 
+| Tjänst | Typ | Egenskaper | I Nordviks miljö |
+|---|---|---|---|
+| EBS | blocklagring | disk till __en__ server i en AZ, försvinner med servern om den ska | rotdisken (8 GiB gp3, krypterad) |
+| EFS | fillagring (NFS) | delas av många servrar i flera AZ, växer automatiskt | `wp-content` (uppladdningar, teman, tillägg), cirka 20 GB |
+| S3 | objektlagring | obegränsad, mycket hållbar, livscykel och versionshantering | backuper i 30 dagar, CloudTrail-loggar |
+| RDS | hanterad databas | AWS sköter installation, patchar, backup och failover | MariaDB Multi-AZ, cirka 2 GB |
+ 
+Uppdelningen gör servrarna __tillståndslösa__: inget som måste sparas ligger på EBS, så en server kan bytas ut när som helst utan att data går förlorad.
+ 
+### *__Virtualiseringsnivåerna__*
+ 
+| Nivå | Vad som virtualiseras | Du ansvarar för | AWS-tjänst | Start | Betalning |
+|---|---|---|---|---|---|
+| Virtuell maskin (VM) | hårdvaran – varje VM har eget operativsystem ovanpå en hypervisor (Nitro) | operativsystem, patchar, runtime, applikation | EC2 | minuter | per sekund som servern körs |
+| Container | operativsystemet – containrar delar värdens kärna men är isolerade processer | image med runtime och applikation | ECS, EKS, Fargate | sekunder | per server (ECS på EC2) eller per container och sekund (Fargate) |
+| Serverless | allt utom koden – AWS sköter servrar, skalning och tillgänglighet | bara funktionens kod | Lambda | millisekunder till sekunder | per anrop och körtid |
+ 
+- __Ju högre nivå, desto mindre drift men mindre kontroll:__ en VM kan köra vad som helst men måste patchas. Serverless kräver ingen drift men passar bara korta, tillståndslösa jobb (max 15 minuter per anrop).
+- __I Nordviks miljö används två nivåer:__ VM för WordPress, som är en långlivad applikation som läser och skriver filer, och serverless för kontrollerna, som körs några sekunder åt gången. Containrar är nästa steg (se cloud native-strategin).
+ 
+### *__Varför central monitorering är väsentlig i en skalbar miljö__*
+ 
+- __Servrarna är tillfälliga:__ Auto Scaling startade cirka 20 servrar under testerna, och de flesta finns inte kvar. Loggar och mätvärden måste därför ligga centralt i CloudWatch.
+- __CPU styr skalningen:__ target tracking håller CPU runt 60 %. Larmet vid 70 % visar när skalningen inte hinner med.
+- __Minne och disk syns inte utifrån:__ CloudWatch-agenten mäter dem inifrån. Rätt mått är avgörande – `mem_used_percent` visade 72 % på en server som var 89 % full.
+- __Fel kan finnas på vilken server som helst:__ central loggning söker i alla servrar på en gång.
+- __Besökarens perspektiv:__ Lambda-kontrollen anropar portalen utifrån och visade att den svarade under alla tester.
+- __Snabb reaktion:__ larmen mailade driften 1–3 minuter efter att belastningen började.
+- __Planering och spårbarhet:__ mätvärden visar hur data och last växer, och CloudTrail och flow logs visar vem som gjorde vad och vad som blockerades.
+
+### *__Stackar (lager)__*
+ 
+| # | Stack | Mall | Region | Innehåll | Resurser |
+|---|---|---|---|---|---|
+| 08 | `nordvik-budget` | `V49_08-budget.yaml` | us-east-1 | månadsbudget 120 USD med tre e-postlarm | 1 |
+| 00 | `nordvik-foundation` | `V49_00-foundation.yaml` | eu-north-1 | SNS-ämne för driftlarm (e-post), CloudTrail (multi-region, loggvalidering) + bucket | 5 |
+| 01 | `nordvik-network` | `V49_01-network.yaml` | eu-north-1 | VPC, 6 subnät i 2 AZ, 3 route tables, internet gateway, S3 gateway endpoint, 3 NACL:er (16 regler), NAT-instans med självläkningslarm, VPC flow logs | 56 |
+| 02 | `nordvik-security` | `V49_02-security.yaml` | eu-north-1 | 4 kedjade security groups (alb → web → db/efs) | 7 |
+| 03 | `nordvik-data` | `V49_03-data.yaml` | eu-north-1 | RDS MariaDB Multi-AZ, EFS + 2 mount targets, backup-bucket, 2 genererade hemligheter, 2 logggrupper | 11 |
+| 04 | `nordvik-iam` | `V49_04-iam.yaml` | eu-north-1 | 3 roller (webbserver, IT-drift, konsult), instansprofil, 2 grupper, självbetjäningspolicy, backup-bucketens policy | 8 |
+| 05 | `nordvik-app` | `V49_05-app.yaml` | eu-north-1 | ALB + target group + lyssnare + 4 regler, launch template, Auto Scaling-grupp, target tracking, 2 schemalagda åtgärder, veckopatchning (SSM), 5 logggrupper | 18 |
+| 06 | `nordvik-monitoring` | `V49_06-monitoring.yaml` | eu-north-1 | 12 larm, metrikfilter, 2 Lambda-kontroller med EventBridge-scheman, dashboard | 24 |
+| 07 | `nordvik-github` | `V49_07-github-oidc.yaml` | eu-north-1 | OIDC-provider för GitHub Actions och deploy-rollen (inga nycklar i GitHub) | 2 |
+ 
+Lagren driftsätts i ordning 08 → 00 → 06 och raderas i omvänd ordning. Varje lager exporterar sina id:n (`nordvik-<Nyckel>`) och nästa lager importerar dem. Stack 07 skapas en gång lokalt och lämnas kvar vid destroy från GitHub, eftersom det är workflowens egen identitet. Antalet resurser gäller standardinställningarna; valbara resurser (NAT Gateway, HTTPS-lyssnare, WAF) skapas bara när de slås på.
+ 
+__Budget-stacken ligger i us-east-1__ eftersom resursen `AWS::Budgets::Budget` bara finns där. Budgeten gäller hela kontot och innehåller ingen Nordvik-data.
+ 
+__Retain och snapshot:__ backup-bucketen och CloudTrail-bucketen har `DeletionPolicy: Retain` och databasen `Snapshot`, så att data inte försvinner av misstag. `V49_destroy.sh` tömmer och raderar bucketarna och kan radera den sista snapshoten (`--delete-snapshots`).
+ 
+### *__Arkitektur i korthet__*
+ 
+| Nivå | Tjänst | Placering | Nås från |
+|---|---|---|---|
+| Kant | Application Load Balancer (+ valfri WAF) | publika subnät, 2 AZ | internet, port 80 (443 med certifikat) |
+| Applikation | EC2 t3.micro i Auto Scaling-grupp (2–6) | privata app-subnät, 2 AZ | bara ALB |
+| Data | RDS MariaDB Multi-AZ, EFS | privata data-subnät, 2 AZ, ingen väg till internet | bara webbservrarna |
+| Backup | S3 `nordvik-backup-03timnor-01` | regional tjänst, via S3 gateway endpoint | webbservrarna (läsa och skriva, inte radera) och IT-drift |
+| Utgående | NAT-instans t4g.micro | publikt subnät a | webbservrarna (80/443) |
+| Drift | Systems Manager, CloudWatch, Lambda, SNS | regionala tjänster | IT-drift via roll med MFA och admin-nät |
+ 
+### *__Nätverk__*
+ 
+| Subnät | CIDR | AZ | Typ | Route table | Innehåll |
+|---|---|---|---|---|---|
+| public-a | 10.0.0.0/24 | eu-north-1a | publikt | public | ALB-nod, NAT-instans |
+| public-b | 10.0.1.0/24 | eu-north-1b | publikt | public | ALB-nod |
+| app-a | 10.0.10.0/24 | eu-north-1a | privat | app | webbservrar |
+| app-b | 10.0.11.0/24 | eu-north-1b | privat | app | webbservrar |
+| data-a | 10.0.20.0/24 | eu-north-1a | privat | data | RDS (primär eller standby), EFS mount target |
+| data-b | 10.0.21.0/24 | eu-north-1b | privat | data | RDS (primär eller standby), EFS mount target |
+ 
+VPC: `10.0.0.0/16`, DNS-stöd och DNS-namn på. Ingen publik IP tilldelas automatiskt (`MapPublicIpOnLaunch: false`). Alla CIDR är parametrar.
+ 
+| Route table | Rutter |
+|---|---|
+| public (public-a, public-b) | 10.0.0.0/16 → local · 0.0.0.0/0 → internet gateway |
+| app (app-a, app-b) | 10.0.0.0/16 → local · 0.0.0.0/0 → NAT-instansen · S3 prefix list → gateway endpoint |
+| data (data-a, data-b) | 10.0.0.0/16 → local (ingen väg till internet alls) |
+ 
+__S3 gateway endpoint:__ gratis. Backuper och Amazon Linux paketförråd når S3 utan att gå via NAT.
+ 
+__NAT:__ `NatType=Instance` (standard) ger en NAT-instans `t4g.micro` (Graviton, Free Tier) med iptables MASQUERADE, IMDSv2, krypterad disk och bara Session Manager-rättigheter. Två larm gör den självläkande: `nordvik-nat-auto-recover` flyttar den till ny hårdvara vid fel i AWS systemkontroll och `nordvik-nat-auto-reboot` startar om den vid fel i instanskontrollen. `NatType=Gateway` ger i stället en hanterad NAT Gateway (cirka 35 USD/månad).
+ 
+__VPC flow logs:__ avvisad trafik (`REJECT`), 10 minuters aggregering, till `/nordvik/vpc/flow-logs` (30 dagar). Under testdagen avvisades cirka 1 900 anslutningar i timmen, främst portskanningar från internet.
+ 
+#### *__Security groups (stateful)__*
+ 
+| Security group | In | Ut |
+|---|---|---|
+| `nordvik-alb-sg` | tcp 80, 443 från 0.0.0.0/0 | tcp 80 till web-sg |
+| `nordvik-web-sg` | tcp 80 från alb-sg (__ingen port 22__) | tcp 443, 80 till 0.0.0.0/0 (via NAT) · tcp 3306 till db-sg · tcp 2049 till efs-sg |
+| `nordvik-db-sg` | tcp 3306 från web-sg | endast 127.0.0.1/32 (inget ut) |
+| `nordvik-efs-sg` | tcp 2049 från web-sg | endast 127.0.0.1/32 (inget ut) |
+| `nordvik-nat-sg` | tcp 80, 443 från app-a och app-b | tcp 80, 443 till 0.0.0.0/0 |
+ 
+Bakom ALB:n tar varje nivå bara emot trafik från nivån framför, och källan anges som ett security group-id, inte som en IP-adress.
+ 
+#### *__Network ACL:er (stateless, första träff gäller)__*
+ 
+| NACL | Riktning | Regel | Protokoll / port | Källa / mål |
+|---|---|---|---|---|
+| `nordvik-public-nacl` | IN | 100 ALLOW | tcp 80 | 0.0.0.0/0 |
+| | IN | 110 ALLOW | tcp 443 | 0.0.0.0/0 |
+| | IN | 120 ALLOW | tcp 1024–65535 | 0.0.0.0/0 |
+| | IN | 130 ALLOW | udp 1024–65535 | 0.0.0.0/0 |
+| | UT | 100 ALLOW | alla | 0.0.0.0/0 |
+| `nordvik-app-nacl` | IN | 100 ALLOW | tcp 80 | public-a (10.0.0.0/24) |
+| | IN | 101 ALLOW | tcp 80 | public-b (10.0.1.0/24) |
+| | IN | 120 ALLOW | tcp 1024–65535 | 0.0.0.0/0 (svarstrafik) |
+| | IN | 130 ALLOW | udp 1024–65535 | 0.0.0.0/0 (svarstrafik) |
+| | UT | 100 ALLOW | alla | 0.0.0.0/0 |
+| `nordvik-data-nacl` | IN | 100 ALLOW | tcp 3306 | app-a (10.0.10.0/24) |
+| | IN | 101 ALLOW | tcp 3306 | app-b (10.0.11.0/24) |
+| | IN | 110 ALLOW | tcp 2049 | app-a |
+| | IN | 111 ALLOW | tcp 2049 | app-b |
+| | UT | 100 ALLOW | tcp 1024–65535 | app-a |
+| | UT | 101 ALLOW | tcp 1024–65535 | app-b |
+| alla | IN/UT | * DENY | alla | 0.0.0.0/0 |
+ 
+### *__Beräkning (compute)__*
+ 
+#### *__Lastbalanserare och target group__*
+ 
+| Egenskap | Värde |
+|---|---|
+| ALB | `nordvik-alb`, application, internet-facing, IPv4, noder i public-a + public-b, alb-sg |
+| Lyssnare 80 | HTTP → target group (med certifikat: omdirigering 301 till HTTPS) |
+| Lyssnare 443 | skapas bara om `CertificateArn` anges: `ELBSecurityPolicy-TLS13-1-2-2021-06` (TLS 1.2 + 1.3) |
+| Attribut | ogiltiga headers släpps, desync-skydd `defensive`, idle timeout 60 s |
+| Target group | `nordvik-web-tg`, HTTP 80, typ instance, algoritm `least_outstanding_requests` |
+| Hälsokontroll | `GET /healthz.php` var 15 s, timeout 5 s, frisk efter 2 OK, ur rotation efter 3 fel, kräver HTTP 200 |
+| Deregistration delay | 30 s |
+| WAF (valfri, `EnableWaf`) | AWS managed rules: Common, KnownBadInputs, WordPress, samt max 1 000 anrop per IP och 5 minuter |
+ 
+`/healthz.php` visar bara att Apache och PHP svarar på servern. Den anropar inte databasen, så ett databasfel gör inte att alla servrar byts ut i onödan. Hela portalen kontrolleras i stället utifrån av Lambda-hälsokontrollen.
+ 
+#### *__Lyssnarregler (åtkomst begränsas i kanten, innan trafiken når en server)__*
+ 
+| Prioritet | Villkor | Åtgärd |
+|---|---|---|
+| 10 | `/wp-admin/admin-ajax.php` | vidarebefordra (behövs för besökarfunktioner) |
+| 20 | `/wp-admin`, `/wp-admin/*`, `/wp-login.php`, `/xmlrpc.php` __och__ källa = admin-nätet | vidarebefordra |
+| 30 | samma sökvägar från alla andra nät | 403 "Administrative access is only allowed from the Nordvik office network." |
+| 40 | `/wp-config.php*`, `/.ht*`, `/readme.html`, `/license.txt`, `/wp-content/debug.log` | 404 "Not found" |
+| standard | allt annat | vidarebefordra till `nordvik-web-tg` |
+ 
+#### *__Auto Scaling-grupp__*
+ 
+| Egenskap | Värde |
+|---|---|
+| Namn | `nordvik-web-asg` |
+| Min / max | 2 / 6 (minst en server per AZ) |
+| Subnät | app-a + app-b (två AZ) |
+| Hälsokontroll | ELB, grace period 600 s |
+| Default instance warmup | 300 s |
+| Gruppmetrik | på, 1 minut |
+| Skalning (target tracking) | `ASGAverageCPUUtilization` runt 60 %, alltså under larmgränsen 70 % |
+| Månadsskiftet (schemalagt, Europe/Stockholm) | den 25:e kl. 06:00: min 4 · den 2:a kl. 23:00: min 2 |
+| CreationPolicy | väntar på signal (`cfn-signal`) från 2 servrar, timeout 20 min |
+| Rolling update | 1 server i taget, minst 2 i tjänst, väntar på signal (max 20 min) |
+| Avisering | SNS om en server inte kan startas eller avslutas |
+ 
+__Kapacitetsberäkning:__ en t3.micro klarar cirka 30 samtidiga besökare under 70 % CPU. Normal last (10–20) ryms på minimum 2 servrar. Vid månadsskiftet (upp mot 120) förvärms 4 servrar (4 × 30 = 120), och target tracking lägger till upp till 6 om lasten blir högre. Den schemalagda skalningen är proaktiv och target tracking reaktiv.
+ 
+#### *__Launch template – webbservrar__*
+ 
+| Egenskap | Värde |
+|---|---|
+| AMI | senaste Amazon Linux 2023 (x86_64), hämtas från SSM Parameter Store vid varje deploy |
+| Instanstyp | t3.micro (Free Tier), detaljerad övervakning (1 minut) |
+| Nyckelpar | __inget__ (åtkomst via Session Manager) |
+| Metadata | IMDSv2 krävs, hop limit 1, instanstaggar i metadata |
+| Disk | 8 GiB gp3, krypterad, raderas med instansen |
+| Nätverk | ingen publik IP, privata app-subnät, web-sg |
+| IAM | instansprofil `nordvik-web-profile` (roll `nordvik-web-role`) |
+| Taggar | `Name=nordvik-web`, `Role=web`, `PatchGroup=nordvik-web` |
+ 
+#### *__Uppstart (user data) – varje server byggs identiskt__*
+ 
+| Steg | Gör |
+|---|---|
+| 1/8 | 1 GiB swap som marginal, installerar Apache, PHP 8 med tillägg, amazon-efs-utils, CloudWatch-agenten, cfn-bootstrap, MariaDB-klient och jq |
+| 2/8 | monterar EFS på `/mnt/efs` med `tls,iam` |
+| 3/8 | läser databasens inloggning från Secrets Manager via instansrollen och väntar tills databasen svarar (TLS) |
+| 4/8 | installerar WP-CLI och WordPress från den officiella tarballen. `wp-content` pekar till EFS |
+| 5/8 | skriver `wp-config.php` (lås på EFS så att två servrar inte gör det samtidigt). Den första servern installerar saiten och temat. Sidan "under konstruktion" skapas om den saknas, och varje start sätter `blog_public=0` (inte indexerad) |
+| 6/8 | härdar Apache och PHP (dolda versioner, inga kataloglistningar, ingen PHP i uploads, säkerhetsheaders, `X-Robots-Tag: noindex, nofollow`), PHP-FPM med 6 workers, systemd `Restart=always` för httpd och php-fpm |
+| 7/8 | konfigurerar CloudWatch-agenten (minne, disk, 5 loggfiler) och backup-timern |
+| 8/8 | testar `/healthz.php` och skickar `cfn-signal`. Vid fel laddas loggen upp till `s3://…/files/bootstrap-failures/` |
+ 
+#### *__Schemalagda jobb__*
+ 
+| Jobb | Var | När | Gör |
+|---|---|---|---|
+| `nordvik-backup.timer` | varje webbserver | dagligen 01:30 UTC (+ upp till 15 min slump) | databasdump (gzip) till `db/<datum>/` och synk av `wp-content` till `files/` – bara EN server per dygn (lås och datummarkering på EFS) |
+| `nordvik-web-weekly-patching` | Systems Manager State Manager | söndagar 03:00 UTC | `AWS-RunPatchBaseline` Install, en server i taget, ingen omstart. Nya servrar patchas direkt vid start |
+| `nordvik-portal-healthcheck` | Lambda (EventBridge) | var 5:e minut | kontrollerar portalen utifrån |
+| `nordvik-backup-check` | Lambda (EventBridge) | varje timme | mäter backupernas ålder |
+| `V49 deploy` (valfri) | GitHub Actions | måndagar 04:00 UTC, om `ENABLE_WEEKLY_REFRESH=true` | deployar om app-stacken, så att servrarna rullas ut från den senaste patchade AMI:n |
+ 
+### *__Data__*
+ 
+#### *__Databas (RDS)__*
+ 
+| Egenskap | Värde |
+|---|---|
+| Instans | `nordvik-db`, MariaDB 11.4 (LTS), db.t4g.micro |
+| Lagring | 20 GiB gp3, växer automatiskt till 50 GiB, krypterad i vila |
+| Placering | __Multi-AZ__ (standby i den andra AZ:n), subnet group data-a + data-b, ej publik, db-sg, port 3306 |
+| Databas / användare | `wordpress` · masteranvändare `nordvikdbadmin` |
+| Lösenord | genereras av Secrets Manager (32 tecken), finns aldrig i repot eller i skript |
+| Parametergrupp | `require_secure_transport=1` (TLS krävs), långsamma frågor > 2 s loggas, utf8mb4 |
+| Automatisk backup | 1 dag (max på AWS Free plan), fönster 00:30–01:00 UTC, point-in-time restore |
+| Underhåll | söndag 02:00–03:00 UTC, automatiska minor-uppgraderingar |
+| Loggar | `error` och `slowquery` till CloudWatch (30 dagar) |
+| Radering | `DeletionPolicy: Snapshot` (sista snapshot tas automatiskt) |
+ 
+#### *__Delad lagring (EFS)__*
+ 
+| Egenskap | Värde |
+|---|---|
+| Filsystem | krypterat i vila, General Purpose, Bursting throughput |
+| Livscykel | filer som inte använts på 30 dagar flyttas till Infrequent Access, tillbaka vid första åtkomst |
+| Mount targets | data-a + data-b, efs-sg |
+| Filsystemspolicy | nekar all åtkomst utan TLS · tillåter bara IAM-behöriga klienter via mount target |
+| Montering | `/mnt/efs` med `tls,iam`. Innehåller `wp-content` (teman, tillägg, uppladdningar), WordPress-nycklarna och lås |
+| AWS Backup | __av med avsikt__ – filerna säkerhetskopieras till S3 av backup-timern, så att alla backuper ligger på ett ställe med samma skydd |
+ 
+#### *__Backup (S3)__*
+ 
+| Egenskap | Värde |
+|---|---|
+| Bucket | `nordvik-backup-03timnor-01` (användarnamn + löpnummer) |
+| Kryptering | SSE-S3 (AES256) med bucket key |
+| Publik åtkomst | helt blockerad, Object Ownership `BucketOwnerEnforced` |
+| Versionshantering | på – en överskriven eller raderad fil kan återställas |
+| Bucket policy | nekar radering och ändring av livscykel/versionshantering för servrarna och konsulten · nekar konsulten att läsa innehållet · nekar all åtkomst utan TLS |
+ 
+| Prefix | Innehåll | Skrivs av | Livscykel |
+|---|---|---|---|
+| `db/<datum>/` | databasdumpar (`wordpress-<tid>.sql.gz`) | backup-timern | raderas efter 30 dagar |
+| `files/wp-content/` | synkade filer | backup-timern | gamla versioner raderas efter 30 dagar |
+| `files/last-backup.json` | tidpunkt för senaste filsynk | backup-timern | – |
+| `files/bootstrap-failures/` | loggar från servrar som inte kunde starta | uppstartsskriptet | – |
+| alla | ofullständiga uppladdningar, tomma delete-markörer | – | städas efter 7 dagar |
+ 
+Kravet på 30 dagars backup uppfylls av S3 och inte av RDS automatiska backup, som bara får vara 1 dag på Free plan.
+ 
+#### *__Hemligheter (Secrets Manager)__*
+ 
+| Hemlighet | Skapas av | Innehåll | Läses av |
+|---|---|---|---|
+| RDS-inloggning | CloudFormation | `nordvikdbadmin` + 32 tecken | webbservrarna (uppstart och backup) |
+| WordPress-administratör | CloudFormation | `nordvikadmin` + 24 tecken | första servern vid installationen |
+ 
+### *__Behörigheter (IAM)__*
+ 
+#### *__Tjänsteroller__*
+ 
+| Roll | Antas av | Får | Får inte |
+|---|---|---|---|
+| `nordvik-web-role` | EC2 (webbservrarna, via `nordvik-web-profile`) | läsa de 2 projekthemligheterna · montera EFS · lista, läsa och skriva i backup-bucketen · mätvärden i `CWAgent` · loggar till `/nordvik/web/*` · Session Manager · `cfn-signal` till app-stacken | radera objekt eller versioner, ändra livscykel, versionshantering eller bucket policy (__explicit Deny__) |
+| `nordvik-nat-role` | EC2 (NAT-instansen) | Session Manager | allt annat |
+| `nordvik-flowlogs-role` | VPC flow logs (bara eget konto) | skriva till `/nordvik/vpc/flow-logs` | allt annat |
+| `nordvik-healthcheck-lambda-role` | Lambda | mätvärden i `Nordvik/Portal`, egen logggrupp | allt annat |
+| `nordvik-backupcheck-lambda-role` | Lambda | __lista__ backup-bucketen (inte läsa innehållet), mätvärden, egen logggrupp | läsa backupdata |
+| `nordvik-github-deploy-role` | GitHub Actions via OIDC, bara repot `03timnor/AWS_MOV25` från `main` eller environment `production` | PowerUserAccess + IAM för `nordvik-*`-resurser | ändra sin egen roll · deploya utanför eu-north-1 (utom budget-stacken) |
+ 
+Servrarna och Lambda-funktionerna får tillfälliga behörigheter från sina roller. __Inga åtkomstnycklar lagras på servrarna eller i GitHub.__
+ 
+#### *__Människor (bara via grupper och roller)__*
+ 
+| Grupp | Personer | Gruppen ger | Roll som antas | Villkor för att anta rollen |
+|---|---|---|---|---|
+| `nordvik-it-ops` | IT-drift (3) | `sts:AssumeRole` på IT-driftsrollen + eget lösenord och MFA | `nordvik-it-ops-admin` (max 4 h) | MFA __och__ admin-nätet (`aws:SourceIp`) |
+| `nordvik-consultants` | extern konsult | `sts:AssumeRole` på konsultrollen + eget lösenord och MFA | `nordvik-consultant-readonly` (max 1 h) | MFA (eller External ID om konsulten använder ett eget AWS-konto) |
+ 
+Användarna har inga egna rättigheter. Allt ligger i rollerna, och användare skapas med `V49_create-iam-users.sh` (engångslösenord, lösenordspolicy på minst 14 tecken, byte var 90:e dag). Grupperna är tomma i labbet.
+ 
+| Roll | Får | Får inte (skyddsräcken) |
+|---|---|---|
+| `nordvik-it-ops-admin` | PowerUserAccess + IAMReadOnly · hantera IAM för `nordvik-*` (roller, profiler, policyer, användare, konsultgruppen) · Session Manager och Run Command från admin-nätet | ändra eller radera sin egen roll · arbeta utanför eu-north-1 (`DataMustStayInSweden`, utom globala tjänster och budget-stacken) · stänga av eller ändra CloudTrail · öppna skal eller köra kommandon från andra nät |
+| `nordvik-consultant-readonly` | ViewOnlyAccess, CloudWatchReadOnlyAccess, AmazonEC2ReadOnlyAccess: se instanser, larm, dashboards och loggar | läsa S3-objekt, hemligheter och SSM-parametrar · Session Manager och Run Command · `ec2:GetPasswordData` · ansluta till databasen · `kms:Decrypt` · alla ändringar |
+ 
+#### *__Behörighetsmatris__*
+ 
+| Åtgärd | IT-drift | Konsult | Webbserver |
+|---|---|---|---|
+| Se instanser, larm, loggar | ✓ | ✓ | – |
+| Starta, stoppa, byta servrar | ✓ | ✗ | ✗ |
+| Uppdatera stackar | ✓ | ✗ | ✗ (bara `cfn-signal`) |
+| Skal på server (Session Manager) | ✓ (bara från admin-nätet) | ✗ | – |
+| Läsa databaslösenordet | ✓ | ✗ | ✓ (bara sina 2 hemligheter) |
+| Läsa och skriva backup | ✓ | ✗ | ✓ |
+| Radera backup | ✓ | ✗ | ✗ (Deny i roll __och__ bucket policy) |
+| Arbeta utanför eu-north-1 | ✗ | – | – |
+| Stänga av CloudTrail | ✗ | ✗ | ✗ |
+| Ändra sin egen roll | ✗ | ✗ | ✗ |
+ 
+GitHub-rollen (`nordvik-github-deploy-role`) har PowerUserAccess, eftersom den bygger och river hela miljön. Den begränsas i stället av __vem__ som kan anta den (bara workflows i repot från `main` eller environment `production`), av regionspärren och av att den inte kan ändra sin egen roll.
+ 
+### *__Monitorering__*
+ 
+#### *__Mätvärden__*
+ 
+| Källa | Mätvärden | Dimension |
+|---|---|---|
+| EC2 (utifrån, 1 minut) | CPU | Auto Scaling-gruppen |
+| CloudWatch-agenten (inuti, var 60:e s) | `mem_used_percent`, `mem_available_percent`, `disk_used_percent` (`/`) | Auto Scaling-gruppen + instans |
+| ALB | anrop, 5xx från servrarna, friska och osunda servrar | lastbalanserare, target group |
+| Auto Scaling | antal i tjänst, önskat antal, min, max | gruppen |
+| RDS | CPU, ledigt minne, ledig lagring | `nordvik-db` |
+| Lambda-hälsokontroll | `PortalAvailable` (1/0), `ResponseTimeMs`, `AdminLockdownOk` (1/0) | – |
+| Lambda-backupkontroll | `DbBackupAgeHours`, `FileBackupAgeHours` | – |
+| Metrikfilter | `PhpFatalErrors` (`"PHP Fatal error"` i PHP-loggen) | – |
+ 
+Minneslarmet använder `mem_available_percent` (kärnans MemAvailable). `mem_used_percent` räknar all sidcache som ledig och visade cirka 72 % på en server som i själva verket var 89 % full under testerna.
+ 
+#### *__Larm → SNS `nordvik-ops-alerts` → driftmailet__*
+ 
+| Larm | Mätvärde | Villkor | Saknad data | OK-mail |
+|---|---|---|---|---|
+| `nordvik-web-cpu-high` | EC2 CPU (max i gruppen) | > 70 % i 5 min | inte larm | ja |
+| `nordvik-web-memory-high` | `MIN(mem_available_percent)` (Metrics Insights) | < 20 % ledigt (= > 80 % använt) i 5 min | inte larm | ja |
+| `nordvik-web-disk-high` | `MAX(disk_used_percent)` för `/` (Metrics Insights) | > 80 % i 5 min | inte larm | ja |
+| `nordvik-db-cpu-high` | RDS CPU (snitt) | > 70 % i 5 min | – | ja |
+| `nordvik-db-disk-high` | RDS `FreeStorageSpace` (min) | < 4 GiB (= > 80 % av 20 GiB) | – | ja |
+| `nordvik-db-memory-high` | RDS `FreeableMemory` (min) | < 64 MiB i 2 × 5 min | – | ja |
+| `nordvik-alb-unhealthy-hosts` | ALB `UnHealthyHostCount` (max) | > 0 i 5 × 1 min | inte larm | ja |
+| `nordvik-alb-5xx-errors` | `HTTPCode_Target_5XX_Count` (summa) | > 20 på 5 min | inte larm | nej |
+| `nordvik-php-fatal-errors` | `PhpFatalErrors` (summa) | > 0 på 5 min | inte larm | nej |
+| `nordvik-portal-unavailable` | `PortalAvailable` (min) | < 1 i 2 × 5 min | __larm__ | ja |
+| `nordvik-admin-exposed` | `AdminLockdownOk` (min) | < 1 på 5 min (wp-admin nåbart utifrån) | inte larm | nej |
+| `nordvik-backup-stale` | `DbBackupAgeHours` (max) | > 26 h | __larm__ | ja |
+| `nordvik-nat-auto-recover` | NAT `StatusCheckFailed_System` | ≥ 1 i 2 × 1 min → __återställer instansen__ | – | nej |
+| `nordvik-nat-auto-reboot` | NAT `StatusCheckFailed_Instance` | ≥ 1 i 3 × 1 min → __startar om instansen__ | – | nej |
+ 
+Utöver dessa skapar target tracking två egna larm (`TargetTracking-nordvik-web-asg-AlarmHigh/AlarmLow`) som bara skalar gruppen och inte mailar. `AlarmLow` står normalt i ALARM när lasten är låg och gruppen är på minimum. Auto Scaling mailar dessutom om en server inte kan startas eller avslutas.
+ 
+__SNS-ämne:__ `nordvik-ops-alerts`, e-postprenumeration (bekräftas en gång). Bara CloudWatch och EventBridge i det egna kontot får publicera, och bara över TLS.
+ 
+#### *__Dashboard `nordvik-operations`__*
+ 
+| Ruta | Visar |
+|---|---|
+| Web CPU % | högsta CPU i gruppen, med larmlinje 70 % |
+| Web memory available % | lägsta lediga minne bland servrarna, med larmlinje 20 % |
+| Web disk used % | högsta diskanvändning, med larmlinje 80 % |
+| Servers in service | antal servrar i tjänst och friska servrar bakom ALB |
+| Requests and 5xx | anrop och serverfel |
+| Database CPU % | databasens CPU |
+| External health check | `PortalAvailable` och `ResponseTimeMs` från Lambda |
+| Alarms | status för 11 larm |
+| Latest web server errors | Logs Insights: de senaste raderna från Apaches och PHP:s felloggar på alla servrar |
+ 
+#### *__Central loggning (CloudWatch Logs)__*
+ 
+| Logggrupp | Innehåll | Källa | Lagring |
+|---|---|---|---|
+| `/nordvik/web/httpd-access` | varje anrop | agenten, en ström per instans | 30 d |
+| `/nordvik/web/httpd-error` | Apaches fellogg | agenten | 30 d |
+| `/nordvik/web/php-error` | PHP-FPM:s fellogg (+ metrikfilter) | agenten | 30 d |
+| `/nordvik/web/bootstrap` | uppstarten (user data) | agenten | 30 d |
+| `/nordvik/web/backup` | backup-jobbet | agenten | 30 d |
+| `/aws/rds/instance/nordvik-db/error` | databasens fellogg | RDS-export | 30 d |
+| `/aws/rds/instance/nordvik-db/slowquery` | frågor som tar mer än 2 s | RDS-export | 30 d |
+| `/aws/lambda/nordvik-portal-healthcheck` | en rad per kontroll | Lambda | 30 d |
+| `/aws/lambda/nordvik-backup-check` | en rad per kontroll | Lambda | 30 d |
+| `/nordvik/vpc/flow-logs` | avvisad nätverkstrafik | VPC flow logs | 30 d |
+| CloudTrail (S3) | alla administrativa API-anrop (management events) i kontot, alla regioner, signerade loggfiler | CloudTrail | 90 d |
+ 
+Logggrupperna skapas av CloudFormation innan servrarna startar, så att lagringstiden alltid är satt.
+ 
+### *__Serverless__*
+ 
+| Funktion | Startas av | Körmiljö | Gör |
+|---|---|---|---|
+| `nordvik-portal-healthcheck` | EventBridge, `rate(5 minutes)` | Python 3.12, arm64, 128 MB, timeout 30 s, utanför VPC:n | hämtar startsidan som en besökare (`PortalAvailable`, `ResponseTimeMs`) och kontrollerar att `/wp-admin/` ger 403 från internet (`AdminLockdownOk`) |
+| `nordvik-backup-check` | EventBridge, `rate(1 hour)` | Python 3.12, arm64, 128 MB, timeout 60 s | listar backup-bucketen och publicerar åldern på senaste dump och filsynk i timmar (9999 = ingen backup) |
+ 
+Portalen körs på EC2 enligt uppgiften, medan kontrollerna av hälsa och backup är serverlösa: de körs bara några sekunder i taget, kostar i praktiken inget och övervakar portalen utifrån, oberoende av servrarna.
+ 
+### *__Script__*
+ 
+| Script | Gör |
+|---|---|
+| `V49_lib.sh` | gemensamma funktioner och inställningar, körs inte själv (stackordning, stackutdata, admin-IP, körning på server via SSM) |
+| `V49_deploy.sh` | skapar eller uppdaterar alla stackar i rätt ordning, eller bara de som anges (`app monitoring`, `github`). Rensar misslyckade stackar och tomma kvarlämnade buckets automatiskt |
+| `V49_validate.sh` | cfn-lint, CloudFormation-validering mot AWS (hoppas över med `--offline`) och shellcheck |
+| `V49_verify.sh` | 39 kontroller mot kraven (D1–D7, IaC, kostnad), inklusive kontroller på en server via Systems Manager. Ändrar inget. Skriver `docs/verification-<datum>.md` |
+| `V49_resilience-test.sh` | kör beteendetesterna (`all`, `backup`, `alarms`, `load`, `self-healing`, `az-failure`) och skriver `docs/resilience-<datum>.md`. __Ändrar miljön med avsikt__ |
+| `V49_load-test.sh` | simulerar besökare med curl: månadsskiftet (120 besökare med lästid) eller stress (ingen paus) |
+| `V49_alarm-test.sh` | belastar CPU, minne och disk på en server via Run Command och väntar tills larmen går |
+| `V49_self-healing-test.sh` | dödar Apache (systemd ska starta om det) och slår ut hälsokontrollen på en server (ALB och Auto Scaling ska ersätta den) |
+| `V49_az-failure-test.sh` | tar bort en AZ ur Auto Scaling-gruppen, kan samtidigt tvinga en RDS-failover, mäter tillgängligheten och återställer |
+| `V49_backup-now.sh` | kör backupen direkt och kontrollerar att den nådde S3 |
+| `V49_create-iam-users.sh` | skapar användare i `nordvik-it-ops` eller `nordvik-consultants`, med engångslösenord och lösenordspolicy |
+| `V49_set-admin-cidr.sh` | byter admin-nätet överallt där det används (ALB-regler, IT-driftsrollens trust policy och skalspärr). Utan argument: din egen IP. Vid överlämning: `198.51.100.0/24` |
+| `V49_destroy.sh` | raderar allt i omvänd ordning efter bekräftelse, tömmer behållna buckets. `--yes`, `--keep-github`, `--delete-snapshots` |
+ 
+### *__GitHub Actions__*
+ 
+| Workflow | Startas | Environment | Gör |
+|---|---|---|---|
+| `V49 validate` | varje push och pull request som rör V49 | – | `V49_validate.sh --offline` (lint, ingen AWS-åtkomst) |
+| `V49 deploy` | manuellt (val av stackar) · måndagar 04:00 UTC om `ENABLE_WEEKLY_REFRESH=true` | `production` | validerar, deployar och kör verify utan serverkontroller |
+| `V49 verify` | manuellt · dagligen 06:30 UTC om `ENABLE_DAILY_VERIFY=true` | – | verify med eller utan serverkontroller, sammanfattning och rapport som artefakt |
+| `V49 resilience tests` | manuellt (val av test, databas-failover) | `production` | resilienstesterna, max 150 min, rapport som artefakt |
+| `V49 destroy` | manuellt, kräver att `nordvik` skrivs in | `production` | raderar allt utom `nordvik-github`, valfritt även sista snapshoten |
+ 
+Alla workflows utom validate loggar in i AWS med __OIDC__ (tillfälliga nycklar, 2 timmar för deploy, destroy och resilienstester, 1 timme för verify) via `nordvik-github-deploy-role`. Environment `production` får bara köras från branch `main`. I GitHub finns bara tre variabler (`AWS_DEPLOY_ROLE_ARN`, `ALERT_EMAIL`, `ADMIN_CIDR`) och inga hemligheter. `.gitignore` håller `config/nordvik.env` och verifieringsrapporter med kontonummer utanför repot, och `.gitattributes` tvingar LF-radslut för skript och mallar.
+ 
+### *__Defense in depth__*
+ 
+| Lager | Skydd |
+|---|---|
+| Kant | ALB som enda väg in · wp-admin bara från admin-nätet (403 annars) · känsliga filer ger 404 · ogiltiga headers släpps · valfri WAF |
+| Nätverk | tre nivåer i privata och publika subnät · data-nivån har ingen väg till internet · NACL per nivå · flow logs över avvisad trafik |
+| Instanser | kedjade security groups (källa = security group) · ingen publik IP, ingen SSH, inget nyckelpar · IMDSv2 · krypterad disk · härdad Apache/PHP · veckopatchning |
+| Identitet | least privilege per roll · MFA och admin-nät för IT-drift · konsulten bara läsrätt · explicita Deny-regler (radering, region, CloudTrail, egen roll) · inga lagrade nycklar (instansroller, OIDC) |
+| Data | kryptering i vila (RDS, EFS, S3, EBS) och under överföring (TLS krävs av RDS, EFS och S3) · hemligheter genereras av AWS · backup som inte kan raderas av servrarna (roll __och__ bucket policy) · versionshantering |
+| Spårbarhet | CloudTrail i alla regioner med loggvalidering · central loggning · larm till driften |
+ 
+### *__Krav och var de uppfylls__*
+ 
+| Krav | Lösning | Verifierat |
+|---|---|---|
+| 2 600 besök/dag, 10–20 samtidiga, 120 vid månadsskiftet | ALB + Auto Scaling 2–6, target tracking 60 %, förvärmning till 4 den 25:e–2:a | lasttest: 120 besökare, 0,0 % fel · stress: 3 → 5 servrar |
+| Tåla bortfall av en server | ELB-hälsokontroll, Auto Scaling ersätter, systemd startar om tjänster | självläkning: Apache åter efter 6 s, server ersatt efter 2 min 25 s, 100 % tillgänglighet |
+| Tåla bortfall av en AZ | allt i 2 AZ, RDS Multi-AZ, EFS regional | AZ-test: 94 % tillgänglighet, databasen bytte AZ |
+| Databas ~2 GB (+100 MB/mån) | RDS 20 GiB, autoskalning till 50 GiB | – |
+| Filer ~20 GB (+500 MB/mån) | EFS (växer automatiskt, IA efter 30 dagar) | – |
+| Backup 30 dagar utanför servrarna | S3 med livscykel, versionshantering, daglig timer, backup-kontroll | backup-test, `backup-stale` OK |
+| IT-drift full administration | `nordvik-it-ops-admin` | verify (D2), policysimulering |
+| Konsult bara läsrätt | `nordvik-consultant-readonly` | verify (D2) |
+| Servrar läsa/skriva backup men inte radera, inga nycklar | `nordvik-web-role` + bucket policy | verify, simulering (`explicitDeny`), test på server |
+| Databasen aldrig nåbar från internet | privat data-subnät utan route, db-sg, NACL, `PubliclyAccessible=false` | verify (D3) |
+| Admin bara från 198.51.100.0/24 (egen IP i labbet) | parametern `AdminCidr` i ALB-regler och IAM, `V49_set-admin-cidr.sh` | verify (D3), `admin-exposed` OK |
+| Larm CPU > 70 % 5 min, minne > 80 %, disk > 80 % | 3 larm till SNS | larmtest: alla tre gick till ALARM och OK, mail mottagna |
+| Max 120 USD/månad med budget och larm | budget med larm vid 50 %, 80 % och prognos 100 % | budget: prognos 1,89 USD för december |
+| All data i Sverige | eu-north-1, regionspärr för IT-drift och GitHub | verify (IaC) |
+| Mindre serverunderhåll | veckopatchning, ny AMI vid varje deploy, Session Manager, hanterade tjänster (RDS, EFS) | State Manager: Success |
+| Namngivning `nordvik-<syfte>` | alla resurser, bucket `nordvik-backup-03timnor-01` | – |
+ 
+### *__VG-kriterier__*
+ 
+| Kriterium | Hur |
+|---|---|
+| IAM i en komplex lösning mellan flera roller | 8 roller med en uppgift var (webbserver, NAT, flow logs, 2 Lambda, IT-drift, konsult, GitHub). Människor via grupper som bara får anta roller. Villkor (MFA, käll-IP, region, External ID). Explicita Deny som skyddsräcken. Rollpolicy och bucket policy som dubbla lås. OIDC i stället för nycklar |
+| Huvudsakligen IaC, parametriserad och återskapbar | 9 mallar med parametrar och export/import mellan lager. Inga resurser skapas manuellt i konsolen. Miljön revs och byggdes om helt från repot två gånger, och verify gick igenom direkt efteråt |
+| Defense in depth i väsentliga delar | se tabellen ovan: kant, nätverk, instanser, identitet, data och spårbarhet |
+| Automatisera en väsentlig del | deploy, verify, resilienstester och destroy som skript och GitHub Actions · validering vid varje push · självläkning (Auto Scaling, systemd, NAT-återställning) · automatisk backup, patchning och skalning · serverlösa kontroller |
+ 
+### *__Kostnadsstyrning__*
+ 
+| Val | Effekt |
+|---|---|
+| t3.micro, t4g.micro (NAT) och db.t4g.micro | Free Tier-berättigade typer (för RDS gäller Free Tier bara Single-AZ – Multi-AZ kostar extra men krävs för AZ-bortfall) |
+| NAT-instans i stället för NAT Gateway | några USD i stället för cirka 35 USD/månad |
+| S3 gateway endpoint | gratis, backup och paket går inte via NAT |
+| Flow logs bara för `REJECT` | mindre loggvolym |
+| Minimum 2 servrar, förvärmning bara vid månadsskiftet | betalar bara för kapacitet när den behövs |
+| EFS Infrequent Access efter 30 dagar | billigare lagring för gamla filer |
+| WAF och HTTPS valbara | slås på när Nordvik har domän (WAF cirka 8–10 USD/månad) |
+| `DB_MULTI_AZ=false` | billigare labbläge (används inte – Multi-AZ krävs för AZ-bortfall) |
+| Budget med larm | mail vid 50 % och 80 % av 120 USD och om prognosen överstiger budgeten |
+ 
+### *__Begränsningar och iakttagelser__*
+ 
+| Område | Iakttagelse | Åtgärd / förslag |
+|---|---|---|
+| HTTPS | Portalen körs över HTTP ("Inte säker"), eftersom det inte finns någon egen domän i labbet | `CertificateArn` och `DomainName` finns som parametrar – med ett ACM-certifikat skapas HTTPS-lyssnaren och HTTP omdirigeras |
+| Utgående trafik | NAT-instansen finns bara i public-a, och båda app-subnäten använder den. Om hela AZ a faller fortsätter servrarna i AZ b att svara besökare, men de når inte AWS-tjänster utan endpoint (Secrets Manager, Systems Manager, CloudWatch), och nya servrar kan inte byggas (WordPress, WP-CLI, Secrets Manager, cfn-signal). AZ-testet tog bort AZ:n ur Auto Scaling-gruppen men inte NAT-instansen | NAT Gateway per AZ (`NatType=Gateway`), VPC interface endpoints för Secrets Manager, SSM och CloudWatch, eller en färdig AMI |
+| Databasen under extrem last | Under stresstestet (120 besökare utan paus) blev db.t4g.micro flaskhalsen: 0,9 % HTTP 500 och `alb-5xx-errors` gick | sidcache (till exempel CloudFront eller ett cache-tillägg), större databasklass eller Aurora |
+| Uppstartstid | En ny server tar cirka 2–3 minuter att bygga och bli frisk, och minneslarmet kan slå till kortvarigt under uppstarten | färdig AMI ("golden image") med EC2 Image Builder, eller fler utvärderingsperioder |
+| Minnesmätning | `mem_used_percent` räknar sidcache som ledig | larmet använder `mem_available_percent` |
+| Larmgräns för databasens minne | Gränsen 200 MiB låg över normalnivån (cirka 170 MB) och larmet stod i ALARM från start | sänkt till 64 MiB. Lärdom: `aws cloudformation deploy` behåller en stacks gamla parametervärden, så gränsen skickas nu uttryckligen av deploy-skriptet |
+| Dashboard | Två Metrics Insights-frågor i samma graf gav ett fel | en graf per fråga |
+| Tidszoner | Rapporter och de flesta loggar använder UTC, larmhistoriken svensk tid (+01:00) | anges vid varje logg i verifieringen |
+| TLS till databasen | Trafiken är krypterad, men WordPress verifierar inte databasens certifikat | installera RDS CA-paketet och verifiera certifikatet |
+| RDS automatisk backup | 1 dag (max på Free plan) | 30 dagar uppfylls av S3-dumparna. 7 dagar eller mer på ett betalt konto |
+| EFS | AWS Backup avstängt | med avsikt – filerna säkerhetskopieras till S3 |
+| CloudTrail | Ingen KMS-kryptering och ingen koppling till CloudWatch Logs | valt bort för kostnaden. Kan slås på |
+| GitHub | Required reviewers är inte påslaget för `production` | i produktion: en annan person i IT-drift godkänner varje deploy |
+| IAM-grupper | Tomma i labbet | användare läggs till med `V49_create-iam-users.sh` när personerna börjar |
+| Admin-nät | Labbet använder egen IP | `V49_set-admin-cidr.sh 198.51.100.0/24` vid överlämning |
+
+### *__Väg till Cloud native / Cloud native strategi__*
+ 
+__Redan cloud native:__ IaC (CloudFormation i GitHub), hanterade tjänster (RDS, EFS, S3), Auto Scaling över två AZ, självläkning, serverless kontroller (Lambda) och roller i stället för nycklar. WordPress körs dock fortfarande på servrar som byggs, patchas och övervakas inifrån.
+ 
+__Strategi:__ stegvis. Varje steg löser ett problem som setts i testerna, kan backas och prövas mot budgeten. Alla tjänster finns i eu-north-1, så data stannar i Sverige.
+ 
+#### *__Steg och valda AWS-tjänster__*
+ 
+1. __Säkrare kant:__ Route 53 + ACM ger HTTPS (parametrarna finns redan i mallen). AWS WAF stoppar skadliga anrop. CloudFront cachar statiskt innehåll och avlastar databasen, som var flaskhalsen i stresstestet – men bara publikt innehåll, eftersom CloudFront cachar utanför Sverige.
+2. __Inga enskilda felpunkter:__ NAT Gateway per AZ eller VPC-endpoints för Secrets Manager, SSM och CloudWatch, eftersom NAT-instansen i dag bara finns i AZ a.
+3. __Mindre serverunderhåll:__ EC2 Image Builder (färdig AMI, snabbare start än dagens 2–3 min), AWS Backup med Vault Lock (backuper som ingen kan radera) och IAM Identity Center (SSO med MFA för personalen).
+4. __Containrar:__ WordPress på ECS med Fargate, image i ECR, bakom samma ALB och med samma EFS, RDS och Secrets Manager. Inga servrar att patcha och uppstart på sekunder.
+   - __Inte Lambda:__ WordPress är en långlivad applikation som läser och skriver filer.
+   - __Inte EKS:__ Kubernetes är för stort för en webbplats och en IT-drift på tre personer.
+5. __Databasen vid behov:__ Aurora Serverless v2 skalar med månadsskiftet, ElastiCache minskar databasfrågorna.
+ 
+__Genom alla steg:__ GuardDuty (hotdetektering), Security Hub/Config (kontroll mot best practice) och automatisk rotation av lösenord i Secrets Manager.
+ 
+#### *__Vad det ger__*
+ 
+- __Skalbarhet:__ containrar och Aurora följer lasten på sekunder.
+- __Säkerhet:__ HTTPS, WAF, inga servrar att patcha, oföränderliga backuper.
+- __Drift:__ IT-drift arbetar med applikationen i stället för med servrarna.
+- __Kostnad:__ i Nordviks storlek är EC2 i Free Tier billigast i dag. Vinsten med Fargate och Aurora är främst driften och tillgängligheten, så varje steg prövas mot budgeten på 120 USD/månad.
+ 
+#### *__Vad det ger__*
+ 
+- __Skalbarhet:__ containrar och Aurora följer lasten på sekunder.
+- __Säkerhet:__ HTTPS, WAF, inga servrar att patcha, oföränderliga backuper.
+- __Drift:__ IT-drift arbetar med applikationen i stället för med servrarna.
+- __Kostnad:__ i Nordviks storlek är EC2 i Free Tier billigast i dag. Vinsten med Fargate och Aurora är främst driften och tillgängligheten, så varje steg prövas mot budgeten på 120 USD/månad.
+
+
+### *__Mappstruktur__*
+
+```text
+AWS_MOV25/
+├── .github/
+│   └── workflows/
+│       ├── V49_validate.yml        # lint av mallar och skript vid varje push
+│       ├── V49_deploy.yml          # bygger eller uppdaterar miljön (OIDC, ingen nyckel)
+│       ├── V49_verify.yml          # kontrollerar miljön mot kraven
+│       ├── V49_resilience.yml      # beteendetester: backup, larm, last, självläkning, AZ-bortfall
+│       └── V49_destroy.yml         # river hela miljön
+├── V49_Examination/
+│   ├── config/
+│   │   └── nordvik.env.example     # mall för inställningarna (nordvik.env ignoreras av git)
+│   ├── docs/
+│   │   └── evidence/               # loggar och rapporter från verifieringen
+│   │       ├── alarm-history.txt
+│   │       ├── alb-requests-per-server.txt
+│   │       ├── asg-activity.txt
+│   │       ├── backup-objects.txt
+│   │       ├── github-runs.txt
+│   │       ├── rds-events.txt
+│   │       ├── resilience-2026-12-03-1344.md
+│   │       └── verification-2026-12-03.md
+│   ├── infra/                      # CloudFormation-mallar, en per stack
+│   │   ├── V49_00-foundation.yaml  # SNS för driftlarm, CloudTrail
+│   │   ├── V49_01-network.yaml     # VPC, subnät, NACL, NAT, S3-endpoint, flow logs
+│   │   ├── V49_02-security.yaml    # security groups
+│   │   ├── V49_03-data.yaml        # RDS, EFS, backup-bucket, hemligheter
+│   │   ├── V49_04-iam.yaml         # roller, grupper, bucket policy
+│   │   ├── V49_05-app.yaml         # ALB, launch template, Auto Scaling, patchning
+│   │   ├── V49_06-monitoring.yaml  # larm, dashboard, Lambda-kontroller
+│   │   ├── V49_07-github-oidc.yaml # GitHub Actions-roll via OIDC
+│   │   └── V49_08-budget.yaml      # budget 120 USD (us-east-1)
+│   ├── pictures/                   # arkitekturbild och skärmbilder från verifieringen
+│   ├── scripts/
+│   │   ├── V49_lib.sh              # gemensamma funktioner
+│   │   ├── V49_deploy.sh           # driftsätter stackarna i rätt ordning
+│   │   ├── V49_validate.sh         # cfn-lint, mallvalidering, shellcheck
+│   │   ├── V49_verify.sh           # 39 kontroller mot kraven
+│   │   ├── V49_resilience-test.sh  # kör alla beteendetester, skriver rapport
+│   │   ├── V49_load-test.sh        # månadsskiftestopp och stresstest
+│   │   ├── V49_alarm-test.sh       # utlöser CPU-, minnes- och disklarmen
+│   │   ├── V49_self-healing-test.sh# kraschar Apache och slår ut en server
+│   │   ├── V49_az-failure-test.sh  # simulerar bortfall av en AZ + DB-failover
+│   │   ├── V49_backup-now.sh       # kör backupen direkt och kontrollerar S3
+│   │   ├── V49_create-iam-users.sh # skapar användare i IT-drift- eller konsultgruppen
+│   │   ├── V49_set-admin-cidr.sh   # byter admin-nätet (egen IP / 198.51.100.0/24)
+│   │   └── V49_destroy.sh          # river miljön
+│   └── readme.md                   # den här dokumentationen
+├── .gitattributes                  # LF-radslut för skript och mallar
+├── .gitignore                      # håller nordvik.env och känsliga rapporter utanför repot
+└── README.md                       # översikt över kursens alla veckor
+```
+
+### *__Arkitektur (miljön) ritning__*
+
+![alt text](pictures/architecture.png)
 
 ## *__3. Verifiering__*
 
