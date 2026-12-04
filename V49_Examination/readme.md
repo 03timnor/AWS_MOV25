@@ -5479,7 +5479,7 @@ Uppdelningen gör servrarna __tillståndslösa__: inget som måste sparas ligger
  
 ### *__Varför central monitorering är väsentlig i en skalbar miljö__*
  
-- __Servrarna är tillfälliga:__ Auto Scaling startade cirka 20 servrar under testerna, och de flesta finns inte kvar. Loggar och mätvärden måste därför ligga centralt i CloudWatch.
+- - __Servrarna är tillfälliga:__ under testdagen startade Auto Scaling totalt 20 servrar (som mest 5 samtidigt i stresstestet), och de flesta finns inte kvar. Loggar och mätvärden måste därför ligga centralt i CloudWatch.
 - __CPU styr skalningen:__ target tracking håller CPU runt 60 %. Larmet vid 70 % visar när skalningen inte hinner med.
 - __Minne och disk syns inte utifrån:__ CloudWatch-agenten mäter dem inifrån. Rätt mått är avgörande – `mem_used_percent` visade 72 % på en server som var 89 % full.
 - __Fel kan finnas på vilken server som helst:__ central loggning söker i alla servrar på en gång.
